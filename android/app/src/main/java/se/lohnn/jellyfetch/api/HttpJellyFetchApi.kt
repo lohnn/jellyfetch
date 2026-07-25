@@ -115,12 +115,23 @@ class HttpJellyFetchApi(
         }
     }
 
-    override fun submitUrl(url: String, libraryId: String?, callback: (Result<String>) -> Unit) {
+    /**
+     * `Category` rides in the JSON BODY here (docs/api.md § POST /Jellyfetch/Downloads).
+     * We always send it, including the literal `"Auto"` — that is the documented default
+     * value and exactly what this client already sent before the field became live
+     * server-side, so the Auto path is byte-identical to the previously-verified request.
+     */
+    override fun submitUrl(
+        url: String,
+        libraryId: String?,
+        category: SubmitCategory,
+        callback: (Result<String>) -> Unit,
+    ) {
         run(callback) {
             val conn = openConnection("/Downloads", "POST")
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
-            val json = JSONObject().put("Url", url).put("Category", "Auto")
+            val json = JSONObject().put("Url", url).put("Category", category.wireName)
             // Auto = omit LibraryId entirely (v2 contract: "no LibraryId" ⇒ today's behavior).
             // Only send it when the user explicitly picked a specific library.
             if (!libraryId.isNullOrBlank()) json.put("LibraryId", libraryId)
@@ -129,17 +140,27 @@ class HttpJellyFetchApi(
         }
     }
 
-    override fun submitTorrent(fileName: String, bytes: ByteArray, libraryId: String?, callback: (Result<String>) -> Unit) {
+    /**
+     * ⚠ NOT symmetrical with [submitUrl]. This endpoint is a RAW-BODY upload (the body
+     * is the .torrent bytes, not JSON), so there is nowhere to put a `Category` field —
+     * docs/api.md carries it as the **`?category=` query param** instead, alongside
+     * `?libraryId=`. Getting this wrong is silent: an unknown query param is ignored and
+     * the download simply misfiles, which is the exact bug class this feature exists to fix.
+     *
+     * Auto ⇒ the param is OMITTED (not sent as `category=Auto`), keeping the default
+     * request byte-identical to what this client sent before — nothing regresses for a
+     * user who ignores the selector. Magnets take [submitUrl]; only real .torrent file
+     * uploads land here.
+     */
+    override fun submitTorrent(
+        fileName: String,
+        bytes: ByteArray,
+        libraryId: String?,
+        category: SubmitCategory,
+        callback: (Result<String>) -> Unit,
+    ) {
         run(callback) {
-            // v2 contract: the torrent submit carries the explicit library as the
-            // `?libraryId=` query param (mirrors the JSON LibraryId on /Downloads).
-            // Auto = omit it.
-            val path = if (!libraryId.isNullOrBlank()) {
-                "/Downloads/Torrent?libraryId=" + urlEncode(libraryId)
-            } else {
-                "/Downloads/Torrent"
-            }
-            val conn = openConnection(path, "POST")
+            val conn = openConnection(torrentSubmitPath(libraryId, category), "POST")
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/x-bittorrent")
             writeBody(conn, bytes)
@@ -387,7 +408,65 @@ class HttpJellyFetchApi(
             itemDirectory = o.optStringOrNull("ItemDirectory"),
             title = o.optStringOrNull("Title"),
             message = o.optStringOrNull("Message"),
+            // Non-fatal source-cleanup problem. The operation still succeeded — this
+            // must reach the user as a WARNING, not swallowed and not shown as an error.
+            warning = o.optStringOrNull("Warning"),
         )
+    }
+
+    // --- Ambiguous-classification resolution (jellyfin-plugin, 2026-07-25) -----
+
+    override fun reclassifyJob(
+        jobId: String,
+        category: ConvertTarget,
+        seriesName: String?,
+        season: Int?,
+        episode: Int?,
+        libraryId: String?,
+        callback: (Result<ConvertTypeResult>) -> Unit,
+    ) {
+        run(callback) {
+            // POST /Downloads/{id}/Reclassify
+            //   body {Category, LibraryId?, SeriesName?, Season?, Episode?}
+            //   → 202 with the SAME ConvertTypeResultDto convertType returns, which is
+            //     why the caller can reuse the existing poll-rebind flow unchanged.
+            //   400 invalid / already that category / nothing to re-file
+            //   403 permission (message names the directory + chown/chmod fix)
+            //   404 unknown job · 409 superseded (files already moved — re-read the job)
+            //   all surfaced with cause-specific messages by requireSuccess (W-056).
+            val conn = openConnection("/Downloads/$jobId/Reclassify", "POST")
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            val body = JSONObject().put("Category", category.wireName)
+            // Optional and only meaningful for Series. Omitted (not null-valued) when
+            // unset, so the server applies its own evidence-based naming instead of
+            // being handed a blank it has to defend against.
+            if (!seriesName.isNullOrBlank()) body.put("SeriesName", seriesName)
+            if (season != null) body.put("Season", season)
+            if (episode != null) body.put("Episode", episode)
+            // Corrects the destination library in the SAME move — one rescan, one
+            // chance to fail, rather than re-file then change-library.
+            if (!libraryId.isNullOrBlank()) body.put("LibraryId", libraryId)
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            try {
+                parseJsonBody(conn) { text -> parseConvertTypeResult(JSONObject(text), category) }
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    override fun confirmJobCategory(jobId: String, callback: (Result<Job>) -> Unit) {
+        run(callback) {
+            // POST /Downloads/{id}/ConfirmCategory (no body) → 200 with the updated Job
+            // (CategoryAmbiguity cleared, DeclaredCategory promoted). Touches no files.
+            val conn = openConnection("/Downloads/$jobId/ConfirmCategory", "POST")
+            try {
+                parseJsonBody(conn) { text -> parseJob(JSONObject(text)) }
+            } finally {
+                conn.disconnect()
+            }
+        }
     }
 
     private fun parseLibraryItemPage(o: JSONObject, startIndex: Int): LibraryItemPage {
@@ -611,49 +690,129 @@ class HttpJellyFetchApi(
                 "(usually :8096), e.g. http://192.168.1.10:8096."
     }
 
-    private fun parseJob(o: JSONObject): Job {
-        val stateStr = o.optString("State", "Queued").uppercase()
-        val state = runCatching { JobState.valueOf(stateStr) }.getOrDefault(JobState.QUEUED)
-        return Job(
-            id = o.getString("Id"),
-            title = o.optString("Title", o.optString("Id")),
-            state = state,
-            progressPercent = if (o.has("Percent") && !o.isNull("Percent")) o.getDouble("Percent").toInt() else null,
-            speedBytesPerSec = if (o.has("SpeedBps") && !o.isNull("SpeedBps")) o.getLong("SpeedBps") else null,
-            etaSeconds = if (o.has("EtaSeconds") && !o.isNull("EtaSeconds")) o.getLong("EtaSeconds") else null,
-            errorMessage = if (o.has("ErrorMessage") && !o.isNull("ErrorMessage")) o.getString("ErrorMessage") else null,
-            parentId = o.optStringOrNull("ParentId"),
-            isGroup = o.optBoolean("IsGroup", false),
-            childCount = o.optInt("ChildCount", 0),
-            statusText = o.optStringOrNull("StatusText"),
-            sourceUrl = o.optStringOrNull("SourceUrl"),
-            finalPaths = o.optJSONArray("FinalPaths")?.let { arr ->
-                (0 until arr.length()).map { i -> arr.getString(i) }
-            } ?: emptyList(),
-            createdAt = o.optStringOrNull("CreatedAt"),
-            updatedAt = o.optStringOrNull("UpdatedAt"),
-            completedAt = o.optStringOrNull("CompletedAt"),
-            kind = o.optStringOrNull("Kind"),
-            // Additive per-episode fields (jellyfin-plugin, confirmed 2026-07-04). Read
-            // defensively with optX so an old server without them still parses fine.
-            seriesName = o.optStringOrNull("SeriesName"),
-            seasonNumber = if (o.has("SeasonNumber") && !o.isNull("SeasonNumber")) o.getInt("SeasonNumber") else null,
-            episodeNumber = if (o.has("EpisodeNumber") && !o.isNull("EpisodeNumber")) o.getInt("EpisodeNumber") else null,
-            episodeTitle = o.optStringOrNull("EpisodeTitle"),
-            // Only the detail endpoint populates this; the list endpoint omits/nulls it.
-            children = o.optJSONArray("Children")?.let { arr ->
-                (0 until arr.length()).map { i -> parseJob(arr.getJSONObject(i)) }
-            },
-            // New field (jellyfin-plugin, confirmed 2026-07-05): additive/optional,
-            // same level as SeriesName. parseJobCategory tolerates null/absent/
-            // unrecognized (incl. the request-only "Auto" placeholder, which must
-            // never appear here) by returning null rather than throwing — an old
-            // server without this field parses exactly as before.
-            category = parseJobCategory(o.optStringOrNull("Category")),
-        )
-    }
 
-    /** `optString` returns `""` for both absent and JSON-null; this distinguishes null/absent from a real empty string. */
-    private fun JSONObject.optStringOrNull(name: String): String? =
-        if (has(name) && !isNull(name)) getString(name) else null
+
+
+}
+
+/** `optString` returns `""` for both absent and JSON-null; this distinguishes null/absent from a real empty string. */
+internal fun JSONObject.optStringOrNull(name: String): String? =
+    if (has(name) && !isNull(name)) getString(name) else null
+
+/**
+ * Parse the optional `CategoryAmbiguity` object on a Job. Absent — the common case,
+ * and every pre-2026-07-25 server — ⇒ null ⇒ nothing renders.
+ *
+ * Top-level + `internal` (same testability idiom as [torrentSubmitPath] and
+ * [parseJobCategory]) so every tolerance branch below is pinned by tests rather than
+ * asserted in a comment.
+ *
+ * Tolerant at EVERY level, and one of those choices is a judgement call worth naming:
+ * a missing/blank `Summary` collapses the WHOLE object to null. The contract
+ * guarantees `Summary` is non-empty whenever the object exists, so this branch should
+ * never fire — but if it ever did, the alternative is a badge that opens onto an
+ * empty explanation, and an unexplained "we might be wrong" marker is worse than no
+ * marker at all. Beyond that: `Reason` may be an unknown token (the UI falls back to
+ * `Summary`), `Evidence`/`Alternatives` may be absent or empty, unknown `Alternatives`
+ * entries are DROPPED rather than fatal (a server that grows a fourth kind must not
+ * break this screen), and `Confidence` may be absent.
+ */
+internal fun parseCategoryAmbiguity(o: JSONObject?): CategoryAmbiguity? {
+    if (o == null) return null
+    val summary = o.optStringOrNull("Summary")?.takeIf { it.isNotBlank() } ?: return null
+    val evidence = o.optJSONArray("Evidence")?.let { arr ->
+        (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { it.isNotBlank() } }
+    } ?: emptyList()
+    val alternatives = o.optJSONArray("Alternatives")?.let { arr ->
+        (0 until arr.length()).mapNotNull { i -> ConvertTarget.parse(arr.optString(i)) }
+    } ?: emptyList()
+    return CategoryAmbiguity(
+        summary = summary,
+        reason = o.optStringOrNull("Reason"),
+        evidence = evidence,
+        alternatives = alternatives,
+        confidence = if (o.has("Confidence") && !o.isNull("Confidence")) {
+            o.optDouble("Confidence").takeIf { !it.isNaN() }
+        } else {
+            null
+        },
+    )
+}
+
+/**
+ * Builds the `POST /Jellyfetch/Downloads/Torrent` path with its optional query
+ * params. Top-level + `internal` (same testability idiom as [parseJobCategory]) so
+ * the exact query string this client puts on the wire is asserted by a plain JVM
+ * unit test — no device, no server, no reflection.
+ *
+ * Contract (docs/api.md): both params are optional and independent.
+ *  • `libraryId` — omitted when null/blank (⇒ Auto placement).
+ *  • `category`  — omitted for [SubmitCategory.AUTO] (⇒ no declaration, today's behavior).
+ * Param NAMES are lowercase here, unlike the PascalCase JSON fields on /Downloads.
+ */
+internal fun torrentSubmitPath(libraryId: String?, category: SubmitCategory): String {
+    val params = buildList {
+        if (!libraryId.isNullOrBlank()) add("libraryId=" + queryEncode(libraryId))
+        if (category.isDeclaration) add("category=" + queryEncode(category.wireName))
+    }
+    return if (params.isEmpty()) "/Downloads/Torrent" else "/Downloads/Torrent?" + params.joinToString("&")
+}
+
+/** URL-encode a query value, using %20 rather than `+` (consistent with the class-internal encoder). */
+internal fun queryEncode(s: String): String =
+    java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+
+/**
+ * Parse one Job object from the server's JSON. Top-level + `internal` (same
+ * testability idiom as [torrentSubmitPath] / [parseCategoryAmbiguity]) so REAL
+ * observed server payloads can be pinned by unit tests without an HTTP round-trip —
+ * which is what caught that this server OMITS null fields rather than sending
+ * `null`, making the `has() && !isNull()` reads load-bearing.
+ */
+internal fun parseJob(o: JSONObject): Job {
+    val stateStr = o.optString("State", "Queued").uppercase()
+    val state = runCatching { JobState.valueOf(stateStr) }.getOrDefault(JobState.QUEUED)
+    return Job(
+        id = o.getString("Id"),
+        title = o.optString("Title", o.optString("Id")),
+        state = state,
+        progressPercent = if (o.has("Percent") && !o.isNull("Percent")) o.getDouble("Percent").toInt() else null,
+        speedBytesPerSec = if (o.has("SpeedBps") && !o.isNull("SpeedBps")) o.getLong("SpeedBps") else null,
+        etaSeconds = if (o.has("EtaSeconds") && !o.isNull("EtaSeconds")) o.getLong("EtaSeconds") else null,
+        errorMessage = if (o.has("ErrorMessage") && !o.isNull("ErrorMessage")) o.getString("ErrorMessage") else null,
+        parentId = o.optStringOrNull("ParentId"),
+        isGroup = o.optBoolean("IsGroup", false),
+        childCount = o.optInt("ChildCount", 0),
+        statusText = o.optStringOrNull("StatusText"),
+        sourceUrl = o.optStringOrNull("SourceUrl"),
+        finalPaths = o.optJSONArray("FinalPaths")?.let { arr ->
+            (0 until arr.length()).map { i -> arr.getString(i) }
+        } ?: emptyList(),
+        createdAt = o.optStringOrNull("CreatedAt"),
+        updatedAt = o.optStringOrNull("UpdatedAt"),
+        completedAt = o.optStringOrNull("CompletedAt"),
+        kind = o.optStringOrNull("Kind"),
+        // Additive per-episode fields (jellyfin-plugin, confirmed 2026-07-04). Read
+        // defensively with optX so an old server without them still parses fine.
+        seriesName = o.optStringOrNull("SeriesName"),
+        seasonNumber = if (o.has("SeasonNumber") && !o.isNull("SeasonNumber")) o.getInt("SeasonNumber") else null,
+        episodeNumber = if (o.has("EpisodeNumber") && !o.isNull("EpisodeNumber")) o.getInt("EpisodeNumber") else null,
+        episodeTitle = o.optStringOrNull("EpisodeTitle"),
+        // Only the detail endpoint populates this; the list endpoint omits/nulls it.
+        children = o.optJSONArray("Children")?.let { arr ->
+            (0 until arr.length()).map { i -> parseJob(arr.getJSONObject(i)) }
+        },
+        // New field (jellyfin-plugin, confirmed 2026-07-05): additive/optional,
+        // same level as SeriesName. parseJobCategory tolerates null/absent/
+        // unrecognized (incl. the request-only "Auto" placeholder, which must
+        // never appear here) by returning null rather than throwing — an old
+        // server without this field parses exactly as before.
+        category = parseJobCategory(o.optStringOrNull("Category")),
+        // DeclaredCategory (jellyfin-plugin, 2026-07-25): additive/optional, and
+        // distinct from Category — Category is the EFFECTIVE placement, this is
+        // what the user asked for at submit. Same tolerant parse: absent (old
+        // server) or JSON-null (an Auto submission, the common case) ⇒ null.
+        declaredCategory = parseJobCategory(o.optStringOrNull("DeclaredCategory")),
+        categoryAmbiguity = parseCategoryAmbiguity(o.optJSONObject("CategoryAmbiguity")),
+    )
 }

@@ -10,7 +10,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import se.lohnn.jellyfetch.api.ApiClient
+import se.lohnn.jellyfetch.api.SubmitCategory
 import se.lohnn.jellyfetch.share.CaughtInput
+import se.lohnn.jellyfetch.share.CategoryPickerUi
 import se.lohnn.jellyfetch.share.IntentResolver
 import se.lohnn.jellyfetch.share.LibraryPickerUi
 import se.lohnn.jellyfetch.share.ShareConfirmScreen
@@ -80,17 +82,31 @@ class ShareActivity : ComponentActivity() {
                         onSelectLibrary = { picker.selectLibrary(it) },
                         onRetry = picker::retryLoad,
                     ),
+                    categoryPicker = CategoryPickerUi(
+                        selected = pickerState.category,
+                        onSelect = picker::selectCategory,
+                    ),
                     onCancel = { finish() },
                     onSend = { dontAskAgain ->
                         if (dontAskAgain) prefs.sendWithoutConfirm = true
-                        submit(input, picker.selectedLibraryId)
+                        submit(input, picker.selectedLibraryId, picker.selectedCategory)
                     },
                 )
             }
         }
     }
 
-    private fun submit(input: CaughtInput, libraryId: String? = null) {
+    /**
+     * [category] defaults to [SubmitCategory.AUTO] so the "don't ask again" fast path
+     * (which skips the confirm UI entirely, and therefore the picker) keeps sending
+     * exactly what it always sent. A user who opted out of the dialog opted out of
+     * declaring — silently declaring on their behalf would be worse than not asking.
+     */
+    private fun submit(
+        input: CaughtInput,
+        libraryId: String? = null,
+        category: SubmitCategory = SubmitCategory.AUTO,
+    ) {
         if (!prefs.isConfigured) {
             Toast.makeText(this, R.string.share_not_configured, Toast.LENGTH_LONG).show()
             finish()
@@ -111,9 +127,12 @@ class ShareActivity : ComponentActivity() {
             finish()
         }
 
+        // Both paths carry the declaration. A MAGNET goes through submitUrl (a magnet
+        // is just a Url to the server) — which matters, because magnets are exactly the
+        // case that produced the "series landed as N movies" bug this fixes.
         when (input) {
-            is CaughtInput.UrlOrMagnet -> api.submitUrl(input.url, libraryId, onResult)
-            is CaughtInput.Torrent -> api.submitTorrent(input.fileName, input.bytes, libraryId, onResult)
+            is CaughtInput.UrlOrMagnet -> api.submitUrl(input.url, libraryId, category, onResult)
+            is CaughtInput.Torrent -> api.submitTorrent(input.fileName, input.bytes, libraryId, category, onResult)
         }
     }
 

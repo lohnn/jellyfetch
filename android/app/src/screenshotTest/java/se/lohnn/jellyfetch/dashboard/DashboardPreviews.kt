@@ -4,6 +4,8 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.tooling.preview.Preview
 import com.android.tools.screenshot.PreviewTest
+import se.lohnn.jellyfetch.api.CategoryAmbiguity
+import se.lohnn.jellyfetch.api.ConvertTarget
 import se.lohnn.jellyfetch.api.Job
 import se.lohnn.jellyfetch.api.JobCategory
 import se.lohnn.jellyfetch.api.JobState
@@ -174,3 +176,36 @@ fun DashboardStaleWithErrorDark() =
         ),
         dark = true,
     )
+
+/**
+ * The "we guessed" row badge. Amber, not red — nothing failed; the download worked
+ * and the file is playable, only the *filing* is uncertain. Rendered alongside a
+ * normal completed row so the contrast is visible: the marker has to read as
+ * "worth a glance", not as "broken".
+ */
+private val sampleGuessed = Job(
+    id = "j-guess",
+    title = "Wayside",
+    state = JobState.COMPLETED,
+    progressPercent = 100,
+    category = JobCategory.MOVIE,
+    categoryAmbiguity = CategoryAmbiguity(
+        summary = "3 similarly-named video files numbered 001-003 \u2014 episodes of a series, " +
+            "or a numbered box set?",
+        reason = "OrdinalNumbering",
+        evidence = listOf("001 - Wayside.mp4", "002 - Wayside.mp4", "003 - Wayside.mp4"),
+        alternatives = listOf(ConvertTarget.SERIES),
+    ),
+)
+
+@PreviewTest
+@Preview(name = "Jobs \u00b7 guessed category \u00b7 light", widthDp = 400, heightDp = 400)
+@Composable
+fun DashboardGuessedCategoryLight() =
+    Preview(DashboardState(DashboardState.Content.Jobs(listOf(sampleGuessed, sampleCompleted))), dark = false)
+
+@PreviewTest
+@Preview(name = "Jobs \u00b7 guessed category \u00b7 dark", widthDp = 400, heightDp = 400)
+@Composable
+fun DashboardGuessedCategoryDark() =
+    Preview(DashboardState(DashboardState.Content.Jobs(listOf(sampleGuessed, sampleCompleted))), dark = true)

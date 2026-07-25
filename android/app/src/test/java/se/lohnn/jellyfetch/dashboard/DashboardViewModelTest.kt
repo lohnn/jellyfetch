@@ -17,6 +17,7 @@ import se.lohnn.jellyfetch.api.LibraryItem
 import se.lohnn.jellyfetch.api.LibraryItemPage
 import se.lohnn.jellyfetch.api.LibraryItemType
 import se.lohnn.jellyfetch.api.RemoteSearchCandidate
+import se.lohnn.jellyfetch.api.SubmitCategory
 
 /**
  * Pure-JVM unit tests for [DashboardViewModel] — no Robolectric, no Android
@@ -50,8 +51,8 @@ class DashboardViewModelTest {
         // Unused by these tests — satisfy the interface with no-ops.
         override fun testConnection(callback: (Result<Unit>) -> Unit) = callback(Result.success(Unit))
         override fun listLibraries(callback: (Result<List<LibraryInfo>>) -> Unit) = callback(Result.success(emptyList()))
-        override fun submitUrl(url: String, libraryId: String?, callback: (Result<String>) -> Unit) = callback(Result.success("x"))
-        override fun submitTorrent(fileName: String, bytes: ByteArray, libraryId: String?, callback: (Result<String>) -> Unit) = callback(Result.success("x"))
+        override fun submitUrl(url: String, libraryId: String?, category: SubmitCategory, callback: (Result<String>) -> Unit) = callback(Result.success("x"))
+        override fun submitTorrent(fileName: String, bytes: ByteArray, libraryId: String?, category: SubmitCategory, callback: (Result<String>) -> Unit) = callback(Result.success("x"))
         override fun getJobDetail(id: String, callback: (Result<Job>) -> Unit) = Unit
         override fun getJobLibraryItem(jobId: String, callback: (Result<LibraryItem?>) -> Unit) = Unit
         override fun getItemByPath(path: String, callback: (Result<LibraryItem?>) -> Unit) = Unit
@@ -60,6 +61,8 @@ class DashboardViewModelTest {
         override fun applyCorrectionByResult(itemId: String, candidate: RemoteSearchCandidate, callback: (Result<Unit>) -> Unit) = Unit
         override fun applyCorrectionByProvider(itemId: String, searchType: LibraryItemType, provider: String, providerId: String, callback: (Result<Unit>) -> Unit) = Unit
         override fun convertType(itemId: String, target: ConvertTarget, callback: (Result<ConvertTypeResult>) -> Unit) = Unit
+        override fun reclassifyJob(jobId: String, category: ConvertTarget, seriesName: String?, season: Int?, episode: Int?, libraryId: String?, callback: (Result<ConvertTypeResult>) -> Unit) = Unit
+        override fun confirmJobCategory(jobId: String, callback: (Result<Job>) -> Unit) = Unit
     }
 
     private fun vm(api: FakeApi, configured: Boolean = true) =

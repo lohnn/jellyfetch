@@ -45,6 +45,14 @@ public enum SeriesIntent
     Undeclared,
 
     /// <summary>
+    /// The PAYLOAD's own structure implied a series (see <see cref="PayloadClassifier"/>) and the
+    /// caller chose to act on that inference. Ordinals may be used as episode numbers, but the
+    /// provenance is a guess, not a statement by the user — callers should surface it as such.
+    /// Kept distinct from <see cref="Declared"/> so "we inferred" is never reported as "you said".
+    /// </summary>
+    Inferred,
+
+    /// <summary>
     /// The user explicitly declared this content is a series (submission <c>Category=Series</c>), so
     /// the "is it a series?" question is already answered and a parsed ordinal may be trusted as the
     /// episode number.
@@ -119,7 +127,7 @@ public static class SeasonPackChildBuilder
                 // convert path restart at E01 and overwrite the previous episode.
                 var number = perFile.Episodes.Count > 0
                     ? perFile.Episodes[0]
-                    : intent == SeriesIntent.Declared
+                    : intent != SeriesIntent.Undeclared
                         ? perFile.Ordinal
                         : null;
 

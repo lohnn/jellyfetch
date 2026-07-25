@@ -294,22 +294,55 @@ public sealed class TorrentDownloadHandler : IDownloadHandler, IDisposable
         // item — so the declaration is already here and needs no contract change to consume. This is
         // what lets ordinal-named payloads ("001 - Foo.mp4", the CC/archive.org convention) be laid
         // out as episodes: the declaration answers "is this a series?", which no filename can.
-        var intent = item.Category == MediaCategory.Series
-            ? SeriesIntent.Declared
-            : SeriesIntent.Undeclared;
+        var declared = item.Category == MediaCategory.Series;
 
         var videoFiles = payloadFiles
             .Where(p => VideoExtensions.Contains(Path.GetExtension(p)))
             .ToList();
 
+        // AUTO path: with no declaration, ask what the payload itself can support. The classifier
+        // returns a proposal + honest strength, never a verdict — it will not call bare sequential
+        // numbering "Confident" at any file count, because a numbered box set and a numbered season
+        // are indistinguishable from the payload alone.
+        var classification = PayloadClassifier.Classify(torrentName, MeasureVideoFiles(manager, videoFiles));
+
+        // Act automatically only where the payload proved its kind, or where the suggestion is strong
+        // enough to be worth acting on AND correcting (re-filing is safe now, and the alternative —
+        // a series scattered as standalone movies — is the known-bad outcome).
+        var intent = declared
+            ? SeriesIntent.Declared
+            : PayloadClassifier.MayActAutomatically(classification)
+                ? SeriesIntent.Inferred
+                : SeriesIntent.Undeclared;
+
         // Season pack: the torrent parses as a season pack OR there are multiple distinct
         // episodes among the video files. Lay each episode out itself.
-        if (videoFiles.Count > 1 && LooksEpisodic(top, videoFiles, intent))
+        var result = videoFiles.Count > 1 && LooksEpisodic(top, videoFiles, intent)
+            ? BuildSeasonPackResult(top, videoFiles, stagingDirectory, intent)
+            : BuildSingleResult(top, payloadFiles, torrentName, intent);
+
+        // Admit the guess. Only when WE inferred it: a user declaration is not a guess, and neither
+        // is a payload that proved its own kind. Placement still happens immediately — holding a
+        // torrent risks the payload (staging is purged on failure and seeders disappear), and
+        // correcting a placed item is now safe.
+        if (intent == SeriesIntent.Inferred)
         {
-            return BuildSeasonPackResult(top, videoFiles, stagingDirectory, intent);
+            result.Ambiguity = classification.ToAmbiguity();
         }
 
-        return BuildSingleResult(top, payloadFiles, torrentName, intent);
+        return result;
+    }
+
+    /// <summary>
+    /// Pairs each video file with the length the torrent manifest declares. Sizes come from the
+    /// manifest, never from opening the files — the classifier stays pure and does no media probing.
+    /// </summary>
+    private static IReadOnlyList<PayloadFile> MeasureVideoFiles(TorrentManager manager, IReadOnlyList<string> videoFiles)
+    {
+        var lengths = manager.Files.ToDictionary(f => f.FullPath, f => f.Length, StringComparer.Ordinal);
+        return videoFiles
+            .Select(p => new PayloadFile(p, lengths.TryGetValue(p, out var len) ? len : 0))
+            .ToList();
     }
 
     private static bool LooksEpisodic(ParsedRelease top, IReadOnlyList<string> videoFiles, SeriesIntent intent)
@@ -327,10 +360,10 @@ public sealed class TorrentDownloadHandler : IDownloadHandler, IDisposable
             return true;
         }
 
-        // DECLARATION-GATED: ordinal-only names ("001 - Foo") count as episodic evidence only when
-        // the user declared a series. Without that declaration this stays false, so a numbered movie
-        // box set is never silently promoted to a series — the whole point of the gate.
-        if (intent == SeriesIntent.Declared)
+        // GATED: ordinal-only names ("001 - Foo") count as episodic evidence only when a series was
+        // declared by the user, or inferred from the payload strongly enough to act on. Without
+        // either, this stays false and a numbered box set is never silently promoted to a series.
+        if (intent != SeriesIntent.Undeclared)
         {
             var ordinals = videoFiles.Count(f =>
                 ReleaseNameParser.Parse(Path.GetFileNameWithoutExtension(f)).Ordinal.HasValue);
@@ -401,7 +434,7 @@ public sealed class TorrentDownloadHandler : IDownloadHandler, IDisposable
         // dumping it in the fallback root. An ordinal (if present) supplies the episode number; when
         // there is none we still file it as a series but leave the episode unset, so the placer keeps
         // the original file name instead of inventing a number.
-        if (intent == SeriesIntent.Declared && !(trustworthy && parsed.Kind == ReleaseKind.Episode))
+        if (intent != SeriesIntent.Undeclared && !(trustworthy && parsed.Kind == ReleaseKind.Episode))
         {
             metadata.Category = MediaCategory.Series;
             metadata.SeriesName = FallbackTitle(parsed, torrentName);

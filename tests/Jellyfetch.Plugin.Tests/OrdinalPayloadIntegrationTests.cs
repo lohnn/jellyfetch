@@ -122,6 +122,11 @@ public class OrdinalPayloadIntegrationTests
                 result.Children!,
                 c => c.RelativePath.EndsWith(".nfo", StringComparison.OrdinalIgnoreCase)
                      || c.RelativePath.EndsWith(".txt", StringComparison.OrdinalIgnoreCase));
+
+            // A USER DECLARATION IS NOT A GUESS. The same payload that Auto would flag as ambiguous
+            // must carry no ambiguity marker once the user has stated the kind — otherwise the app
+            // would ask the user to confirm something they just told us.
+            Assert.Null(result.Ambiguity);
         }
         finally
         {
@@ -130,10 +135,12 @@ public class OrdinalPayloadIntegrationTests
     }
 
     [SkippableFact]
-    public async Task Undeclared_same_payload_is_NOT_promoted_to_a_series()
+    public async Task Auto_infers_a_series_from_the_payload_AND_marks_it_as_a_guess()
     {
-        // The gate, verified on a real payload: identical bytes, no declaration => no season tree,
-        // no invented episode numbers. This is what protects a numbered movie box set.
+        // The Auto path, on a real payload. The evidence (3 contiguously-numbered, uniformly-sized
+        // files in one folder) is strong enough to ACT on now that correcting a misfile is safe —
+        // but it does NOT prove kind, so the result must carry an honest admission that we guessed.
+        // Placement still happens immediately: holding a torrent risks the payload.
         var work = NewWorkDir();
         try
         {
@@ -174,15 +181,28 @@ public class OrdinalPayloadIntegrationTests
                 handler.Dispose();
             }
 
-            Assert.NotEqual(MediaCategory.Series, result.Metadata.Category);
-            Assert.True(result.Children is null || result.Children.Count <= 1);
+            // It IS placed as a series — the known-bad alternative was scattering it as standalone
+            // movies, and the payload evidence is strong enough to act on.
+            Assert.Equal(MediaCategory.Series, result.Metadata.Category);
+            Assert.Equal(3, result.Children!.Count);
+            Assert.True(File.Exists(Path.Combine(staging, "Wayside", "Season 01", "Wayside - S01E02.mp4")));
 
-            // No fabricated SxxEyy anywhere on disk.
-            var placed = Directory
-                .EnumerateFiles(staging, "*.mp4", SearchOption.AllDirectories)
-                .Select(Path.GetFileName)
-                .ToList();
-            Assert.DoesNotContain(placed, n => n!.Contains("S01E", StringComparison.OrdinalIgnoreCase));
+            // ...and it ADMITS the guess, in the core's contract shape.
+            Assert.NotNull(result.Ambiguity);
+            Assert.Equal(AmbiguityReason.OrdinalNumbering, result.Ambiguity!.Reason);
+
+            // The summary is rendered verbatim to the user: it must state what we saw and name both
+            // readings, never present the guess as settled.
+            Assert.EndsWith("?", result.Ambiguity.Summary);
+            Assert.Contains("001", result.Ambiguity.Summary);
+            Assert.Contains("collection of separate works", result.Ambiguity.Summary, StringComparison.OrdinalIgnoreCase);
+
+            // The one-tap fix offers the alternative reading.
+            Assert.Equal(new[] { MediaCategory.Movie }, result.Ambiguity.Alternatives.ToArray());
+
+            // Evidence names the user's own files so they recognise the payload.
+            Assert.Contains("001 - Wayside Christmas.mp4", result.Ambiguity.Evidence);
+            Assert.NotNull(result.Ambiguity.Confidence);
         }
         finally
         {

@@ -20,6 +20,34 @@
     <string name="share_library_loading">Loading libraries…</string>
     <string name="share_library_load_failed">Couldn\'t load libraries — tap to retry (Auto still works)</string>
     <string name="share_library_unavailable">Not available for placement</string>
+    <!--
+      Kind declaration (Category on submit). NOTE these are UI labels only — the wire
+      tokens live in SubmitCategory.wireName, never here, so a server-side vocabulary
+      change can never be silently absorbed by a translation.
+    -->
+    <string name="share_category_label">What is this?</string>
+    <string name="share_category_auto">Auto</string>
+    <string name="share_category_movie">Movie</string>
+    <string name="share_category_series">Series</string>
+    <string name="share_category_other">Other</string>
+    <string name="share_category_hint_auto">The server decides. Pick Series for numbered episodes it might file as separate movies.</string>
+    <string name="share_category_hint_declared">Overrides the server\'s own guess.</string>
+
+    <!--
+      Ambiguous classification ("we guessed"). NOTE: the explanation and the evidence
+      lines are NOT here on purpose — the server authors them and they are rendered
+      verbatim. Only the surrounding chrome is translatable, so backend classification
+      vocabulary can never drift from an app-side copy of it.
+    -->
+    <string name="job_category_guessed">Guessed %1$s — tap to check</string>
+    <string name="job_category_guessed_unknown">Filed on a guess — tap to check</string>
+    <string name="ambiguity_section_title">Is this filed correctly?</string>
+    <string name="ambiguity_choose_prompt">It\'s actually a:</string>
+    <string name="ambiguity_confirm">That\'s right, keep it</string>
+    <string name="ambiguity_working">Re-filing…</string>
+    <string name="ambiguity_rescanning">Files moved — waiting for Jellyfin to rescan…</string>
+    <string name="ambiguity_warning">Note: %1$s</string>
+    <string name="ambiguity_dismiss">Dismiss</string>
 
     <!-- Dashboard -->
     <string name="dashboard_empty">No downloads yet.\nShare a link or open a magnet/.torrent to get started.</string>

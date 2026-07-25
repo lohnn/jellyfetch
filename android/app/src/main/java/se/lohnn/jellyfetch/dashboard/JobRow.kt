@@ -86,6 +86,11 @@ fun JobRow(
             fontWeight = FontWeight.Medium,
         )
 
+        // "We guessed" marker. Ambient and honest, never a gate: the files are
+        // already placed and usable. Tapping the row (which already opens the
+        // detail screen) is the correction path — no extra button, no dialog.
+        if (job.needsCategoryReview) GuessedCategoryBadge(job.category)
+
         // Per-state progress + subtitle (mirrors JobsAdapter's when-block exactly).
         JobProgressAndSubtitle(job)
 
@@ -245,6 +250,50 @@ private fun CategoryBadge(category: JobCategory?) {
             .clip(RoundedCornerShape(4.dp))
             .background(MaterialTheme.colorScheme.primaryContainer)
             .padding(horizontal = 6.dp, vertical = 2.dp),
+    )
+}
+
+/**
+ * The row-level "this placement is a guess" marker.
+ *
+ * **Why a badge and not a prompt** (my call as the surface owner, and jellyfin-plugin
+ * adopted it as the contract): a blocking dialog on every ambiguous download punishes
+ * the user for the *backend's* uncertainty, at a moment they didn't choose — often
+ * long after they shared the link and moved on. It also can't be answered well: the
+ * user has no more evidence at that instant than the server had.
+ *
+ * A badge is honest about the same fact and costs nothing to ignore. It is only a
+ * defensible trade because re-filing a misclassification is now non-destructive: the
+ * cost of a wrong guess is one tap, not a lost file. If correction were still
+ * dangerous, "place it and flag it" would be the wrong design and this would have to
+ * ask first.
+ *
+ * Deliberately amber, not red: nothing failed. The download worked; the *filing* is
+ * uncertain. Red here would train users to read a working download as broken.
+ */
+@Composable
+private fun GuessedCategoryBadge(category: JobCategory?) {
+    val kind = when (category) {
+        JobCategory.MOVIE -> stringResource(R.string.category_movie)
+        JobCategory.SERIES -> stringResource(R.string.category_series)
+        JobCategory.OTHER -> stringResource(R.string.category_other)
+        // The server should always send a category alongside an ambiguity, but a
+        // generic marker still beats dropping the signal entirely.
+        null -> null
+    }
+    Spacer(Modifier.height(4.dp))
+    Text(
+        text = if (kind == null) {
+            stringResource(R.string.job_category_guessed_unknown)
+        } else {
+            stringResource(R.string.job_category_guessed, kind)
+        },
+        style = MaterialTheme.typography.labelSmall,
+        color = JfTheme.colors.warningText,
+        modifier = Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(JfTheme.colors.warningBg)
+            .padding(horizontal = 6.dp, vertical = 3.dp),
     )
 }
 

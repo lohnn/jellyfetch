@@ -3,6 +3,8 @@ package se.lohnn.jellyfetch.detail
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.tooling.preview.Preview
 import com.android.tools.screenshot.PreviewTest
+import se.lohnn.jellyfetch.api.CategoryAmbiguity
+import se.lohnn.jellyfetch.api.ConvertTarget
 import se.lohnn.jellyfetch.api.Job
 import se.lohnn.jellyfetch.api.JobCategory
 import se.lohnn.jellyfetch.api.JobState
@@ -69,3 +71,91 @@ fun DetailCompletedMetadataLight() =
 @Composable
 fun DetailCompletedMetadataDark() =
     PreviewDetail(JobDetailState(completedJob, metadata = MetadataState.Loaded(sampleMatched)), dark = true)
+
+// --- Ambiguous classification ("we guessed") ---------------------------------
+//
+// The real Wayside case that motivated the whole change: three ordinal-named
+// files that a series and a numbered box set are genuinely indistinguishable by.
+// The Summary and Evidence lines here are shaped exactly like the server's — they
+// are rendered verbatim, so the preview is also the check that a long, real
+// sentence lays out sanely rather than being clipped.
+
+private val ambiguousJob = Job(
+    id = "j4", title = "Wayside", state = JobState.COMPLETED,
+    progressPercent = 100, category = JobCategory.MOVIE,
+    finalPaths = listOf(
+        "/media/movies/Wayside/001 - Wayside.mp4",
+        "/media/movies/Wayside/002 - Wayside.mp4",
+        "/media/movies/Wayside/003 - Wayside.mp4",
+    ),
+    completedAt = "2026-07-25T11:00:00+00:00",
+    categoryAmbiguity = CategoryAmbiguity(
+        summary = "3 similarly-named video files numbered 001-003 — episodes of a series, " +
+            "or a numbered box set?",
+        reason = "OrdinalNumbering",
+        evidence = listOf("001 - Wayside.mp4", "002 - Wayside.mp4", "003 - Wayside.mp4"),
+        alternatives = listOf(ConvertTarget.SERIES),
+    ),
+)
+
+@PreviewTest
+@Preview(name = "Detail · guessed category · light", widthDp = 400, heightDp = 760)
+@Composable
+fun DetailAmbiguousLight() = PreviewDetail(JobDetailState(ambiguousJob), dark = false)
+
+@PreviewTest
+@Preview(name = "Detail · guessed category · dark", widthDp = 400, heightDp = 760)
+@Composable
+fun DetailAmbiguousDark() = PreviewDetail(JobDetailState(ambiguousJob), dark = true)
+
+/** No server Alternatives — the UI must still offer every other kind. */
+@PreviewTest
+@Preview(name = "Detail · guessed, no alternatives · light", widthDp = 400, heightDp = 760)
+@Composable
+fun DetailAmbiguousNoAlternativesLight() = PreviewDetail(
+    JobDetailState(
+        ambiguousJob.copy(
+            categoryAmbiguity = ambiguousJob.categoryAmbiguity!!.copy(alternatives = emptyList()),
+        ),
+    ),
+    dark = false,
+)
+
+/** Files moved, library index catching up — deliberately NOT reported as "done". */
+@PreviewTest
+@Preview(name = "Detail · re-filing, rescanning · light", widthDp = 400, heightDp = 760)
+@Composable
+fun DetailAmbiguityRescanningLight() = PreviewDetail(
+    JobDetailState(ambiguousJob, ambiguityResolution = AmbiguityResolution.Rescanning),
+    dark = false,
+)
+
+/** Terminal success, with a non-fatal cleanup warning riding along. */
+@PreviewTest
+@Preview(name = "Detail · re-filed + warning · light", widthDp = 400, heightDp = 760)
+@Composable
+fun DetailAmbiguityDoneLight() = PreviewDetail(
+    JobDetailState(
+        completedJob,
+        ambiguityResolution = AmbiguityResolution.Done(
+            message = "Re-filed. Jellyfin has picked up the new location.",
+            warning = "Could not remove the now-empty source folder.",
+        ),
+    ),
+    dark = false,
+)
+
+/** A 403 the user can actually act on — the server's own message, not a paraphrase. */
+@PreviewTest
+@Preview(name = "Detail · re-file failed · light", widthDp = 400, heightDp = 760)
+@Composable
+fun DetailAmbiguityFailedLight() = PreviewDetail(
+    JobDetailState(
+        ambiguousJob,
+        ambiguityResolution = AmbiguityResolution.Failed(
+            "Permission denied writing /srv/media/shows. Run: " +
+                "sudo chown -R jellyfin:jellyfin /srv/media/shows",
+        ),
+    ),
+    dark = false,
+)

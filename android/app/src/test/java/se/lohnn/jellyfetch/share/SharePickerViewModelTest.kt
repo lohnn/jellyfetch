@@ -14,6 +14,7 @@ import se.lohnn.jellyfetch.api.LibraryItem
 import se.lohnn.jellyfetch.api.LibraryItemPage
 import se.lohnn.jellyfetch.api.LibraryItemType
 import se.lohnn.jellyfetch.api.RemoteSearchCandidate
+import se.lohnn.jellyfetch.api.SubmitCategory
 
 /**
  * Pure-JVM tests for the share-popup library picker's decision logic (I-159): the
@@ -48,8 +49,8 @@ class SharePickerViewModelTest {
         }
 
         override fun testConnection(callback: (Result<Unit>) -> Unit) = callback(Result.success(Unit))
-        override fun submitUrl(url: String, libraryId: String?, callback: (Result<String>) -> Unit) = callback(Result.success("j"))
-        override fun submitTorrent(fileName: String, bytes: ByteArray, libraryId: String?, callback: (Result<String>) -> Unit) = callback(Result.success("j"))
+        override fun submitUrl(url: String, libraryId: String?, category: SubmitCategory, callback: (Result<String>) -> Unit) = callback(Result.success("j"))
+        override fun submitTorrent(fileName: String, bytes: ByteArray, libraryId: String?, category: SubmitCategory, callback: (Result<String>) -> Unit) = callback(Result.success("j"))
         override fun listJobs(callback: (Result<List<Job>>) -> Unit) = callback(Result.success(emptyList()))
         override fun getJobDetail(id: String, callback: (Result<Job>) -> Unit) = Unit
         override fun cancelJob(id: String, callback: (Result<Unit>) -> Unit) = callback(Result.success(Unit))
@@ -64,6 +65,8 @@ class SharePickerViewModelTest {
         override fun applyCorrectionByResult(itemId: String, candidate: RemoteSearchCandidate, callback: (Result<Unit>) -> Unit) = callback(Result.success(Unit))
         override fun applyCorrectionByProvider(itemId: String, searchType: LibraryItemType, provider: String, providerId: String, callback: (Result<Unit>) -> Unit) = callback(Result.success(Unit))
         override fun convertType(itemId: String, target: ConvertTarget, callback: (Result<ConvertTypeResult>) -> Unit) = Unit
+        override fun reclassifyJob(jobId: String, category: ConvertTarget, seriesName: String?, season: Int?, episode: Int?, libraryId: String?, callback: (Result<ConvertTypeResult>) -> Unit) = Unit
+        override fun confirmJobCategory(jobId: String, callback: (Result<Job>) -> Unit) = Unit
     }
 
     private fun vm(api: FakeApi) = SharePickerViewModel(apiProvider = { api })
@@ -172,6 +175,99 @@ class SharePickerViewModelTest {
         assertTrue(sut.state.value.libraries.isEmpty())
         assertTrue(sut.state.value.selection is LibrarySelection.Auto)
         assertNull(sut.selectedLibraryId)
+    }
+
+    // --- 5. The kind declaration (Category) ----------------------------------
+    //
+    // The lever that actually fixes "a series landed as N standalone movies".
+    // Distinct from the library pick: LibraryId chooses the ROOT, Category chooses
+    // the LAYOUT, and per docs/api.md an explicit library canNOT fix a layout
+    // problem. These tests pin that they stay independent.
+
+    @Test
+    fun `default kind is Auto — an untouched picker declares nothing`() {
+        val sut = vm(FakeApi { Result.success(listOf(movies, tv)) })
+
+        assertEquals(SubmitCategory.AUTO, sut.selectedCategory)
+        assertFalse(sut.selectedCategory.isDeclaration)
+        // Auto's wire form is the literal the client already sent before the field
+        // went live server-side — so the default request is unchanged.
+        assertEquals("Auto", sut.selectedCategory.wireName)
+    }
+
+    @Test
+    fun `declaring Series is carried as a real declaration`() {
+        val sut = vm(FakeApi { Result.success(listOf(movies, tv)) })
+
+        sut.selectCategory(SubmitCategory.SERIES)
+
+        assertEquals(SubmitCategory.SERIES, sut.selectedCategory)
+        assertTrue(sut.selectedCategory.isDeclaration)
+        assertEquals("Series", sut.selectedCategory.wireName)
+    }
+
+    @Test
+    fun `a declaration can be taken back by reselecting Auto`() {
+        val sut = vm(FakeApi { Result.success(listOf(movies, tv)) })
+
+        sut.selectCategory(SubmitCategory.MOVIE)
+        sut.selectCategory(SubmitCategory.AUTO)
+
+        assertEquals(SubmitCategory.AUTO, sut.selectedCategory)
+        assertFalse(sut.selectedCategory.isDeclaration)
+    }
+
+    @Test
+    fun `declaring a kind never triggers a network call`() {
+        val api = FakeApi { Result.success(listOf(movies, tv)) }
+        val sut = vm(api)
+
+        SubmitCategory.userSelectable.forEach { sut.selectCategory(it) }
+
+        // The kind selector is pure local state: it must not touch the server, so it
+        // keeps working when the server doesn't.
+        assertEquals(0, api.listLibrariesCalls)
+    }
+
+    @Test
+    fun `a failed library load does not block declaring a kind`() {
+        val sut = vm(FakeApi { Result.failure(RuntimeException("offline")) })
+
+        sut.onDropdownOpened()
+        sut.selectCategory(SubmitCategory.SERIES)
+
+        // The one lever that fixes misfiling must survive an unreachable/degraded
+        // library endpoint — the two selectors fail independently.
+        assertEquals("offline", sut.state.value.loadError)
+        assertEquals(SubmitCategory.SERIES, sut.selectedCategory)
+    }
+
+    @Test
+    fun `library pick and kind declaration are independent`() {
+        val sut = vm(FakeApi { Result.success(listOf(movies, tv)) })
+
+        sut.onDropdownOpened()
+        sut.selectLibrary(movies)
+        sut.selectCategory(SubmitCategory.SERIES)
+
+        // Deliberately contradictory-looking (the "Movies" library + a Series
+        // declaration) and that is LEGAL per docs/api.md: LibraryId supersedes the
+        // root, Category still drives the layout. One must not clobber the other.
+        assertEquals("lib-movies", sut.selectedLibraryId)
+        assertEquals(SubmitCategory.SERIES, sut.selectedCategory)
+    }
+
+    @Test
+    fun `the offered kinds are the server's full vocabulary, Auto first`() {
+        // Pinned deliberately: jellyfin-plugin OWNS this vocabulary (Auto|Movie|
+        // Series|Other) and asked for Other to be user-selectable. If the server
+        // vocabulary changes, this test should fail rather than the app silently
+        // offering a stale set.
+        assertEquals(
+            listOf(SubmitCategory.AUTO, SubmitCategory.MOVIE, SubmitCategory.SERIES, SubmitCategory.OTHER),
+            SubmitCategory.userSelectable,
+        )
+        assertEquals(SubmitCategory.AUTO, SubmitCategory.userSelectable.first())
     }
 
     @Test

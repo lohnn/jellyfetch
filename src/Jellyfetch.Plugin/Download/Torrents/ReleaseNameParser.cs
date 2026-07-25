@@ -25,6 +25,22 @@ public enum ReleaseKind
 }
 
 /// <summary>
+/// How a <see cref="ParsedRelease.Ordinal"/> was recognised — see
+/// <see cref="ParsedRelease.OrdinalKind"/> for why the distinction matters.
+/// </summary>
+public enum OrdinalSource
+{
+    /// <summary>No ordinal was found.</summary>
+    None,
+
+    /// <summary>Explicit episode vocabulary ("Episode 3", "Ep 3", "Part 3") — evidence of KIND.</summary>
+    EpisodeWord,
+
+    /// <summary>A bare sequence number ("001 - Foo") — evidence of ORDER only, never of kind.</summary>
+    BareNumber,
+}
+
+/// <summary>
 /// A structured, best-effort interpretation of a scene/community release name.
 /// All fields are guesses; <see cref="Confidence"/> communicates how much to trust them.
 /// Low confidence should route to an unsorted/ fallback rather than a wrong library slot.
@@ -73,6 +89,19 @@ public readonly record struct ParsedRelease
     /// unlike a YouTube playlist position, which is user-reorderable metadata about the content.</para>
     /// </summary>
     public int? Ordinal { get; init; }
+
+    /// <summary>
+    /// Gets HOW <see cref="Ordinal"/> was found. This distinction is the difference between
+    /// evidence of ORDER and evidence of KIND:
+    /// <list type="bullet">
+    ///   <item><see cref="OrdinalSource.EpisodeWord"/> — the payload itself used episode vocabulary
+    ///   ("Episode 3", "Ep 3", "Part 3"). A numbered movie box set does not name its files that way,
+    ///   so this IS kind evidence and can support classifying a payload as a series.</item>
+    ///   <item><see cref="OrdinalSource.BareNumber"/> — just a sequence number ("001 - Foo"). This is
+    ///   order evidence ONLY. A numbered box set and a numbered season are indistinguishable here.</item>
+    /// </list>
+    /// </summary>
+    public OrdinalSource OrdinalKind { get; init; }
 
     /// <summary>Gets a 0..1 confidence score. Below ~0.5 should be treated as unsorted.</summary>
     public double Confidence { get; init; }
@@ -253,7 +282,7 @@ public static class ReleaseNameParser
         //    Only a caller passing SeriesIntent.Declared may turn it into an episode number.
         var tagCut = FirstTagIndex(name);
         var fallbackTitle = CleanTitle(name, tagCut);
-        var ordinal = ExtractOrdinal(name, tagCut);
+        var ordinal = ExtractOrdinal(name, tagCut, out var ordinalSource);
 
         if (ordinal.HasValue)
         {
@@ -273,6 +302,7 @@ public static class ReleaseNameParser
             Season = null,
             Episodes = Array.Empty<int>(),
             Ordinal = ordinal,
+            OrdinalKind = ordinalSource,
             Confidence = string.IsNullOrEmpty(fallbackTitle) ? 0.0 : 0.25,
             Source = rawName,
         };
@@ -286,15 +316,18 @@ public static class ReleaseNameParser
     /// </summary>
     /// <param name="name">The extension-stripped release name.</param>
     /// <param name="tagIndex">Index of the first quality/tag token (search stops before it).</param>
+    /// <param name="source">How the ordinal was found (episode vocabulary vs a bare number).</param>
     /// <returns>The ordinal, or null.</returns>
-    private static int? ExtractOrdinal(string name, int tagIndex)
+    private static int? ExtractOrdinal(string name, int tagIndex, out OrdinalSource source)
     {
         var limit = tagIndex <= 0 || tagIndex > name.Length ? name.Length : tagIndex;
         var head = name[..limit];
 
+        source = OrdinalSource.EpisodeWord;
         var m = EpisodeWordOrdinal.Match(head);
         if (!m.Success)
         {
+            source = OrdinalSource.BareNumber;
             m = BareOrdinal.Match(head);
         }
 
@@ -306,6 +339,7 @@ public static class ReleaseNameParser
             return n;
         }
 
+        source = OrdinalSource.None;
         return null;
     }
 

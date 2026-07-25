@@ -13,6 +13,7 @@ import se.lohnn.jellyfetch.api.LibraryItem
 import se.lohnn.jellyfetch.api.LibraryItemPage
 import se.lohnn.jellyfetch.api.LibraryItemType
 import se.lohnn.jellyfetch.api.RemoteSearchCandidate
+import se.lohnn.jellyfetch.api.SubmitCategory
 
 /**
  * Pure-JVM tests for the correction state machine — the load-bearing business
@@ -46,6 +47,9 @@ class CorrectionViewModelTest {
             callback(convertResponse())
         }
 
+        override fun reclassifyJob(jobId: String, category: ConvertTarget, seriesName: String?, season: Int?, episode: Int?, libraryId: String?, callback: (Result<ConvertTypeResult>) -> Unit) = Unit
+        override fun confirmJobCategory(jobId: String, callback: (Result<Job>) -> Unit) = Unit
+
         override fun getItemByPath(path: String, callback: (Result<LibraryItem?>) -> Unit) {
             byPathCalls++
             val next = if (byPathResponses.isNotEmpty()) byPathResponses.removeAt(0) else Result.success(null)
@@ -68,8 +72,8 @@ class CorrectionViewModelTest {
         // Unused by these tests.
         override fun testConnection(callback: (Result<Unit>) -> Unit) = callback(Result.success(Unit))
         override fun listLibraries(callback: (Result<List<LibraryInfo>>) -> Unit) = callback(Result.success(emptyList()))
-        override fun submitUrl(url: String, libraryId: String?, callback: (Result<String>) -> Unit) = callback(Result.success("j"))
-        override fun submitTorrent(fileName: String, bytes: ByteArray, libraryId: String?, callback: (Result<String>) -> Unit) = callback(Result.success("j"))
+        override fun submitUrl(url: String, libraryId: String?, category: SubmitCategory, callback: (Result<String>) -> Unit) = callback(Result.success("j"))
+        override fun submitTorrent(fileName: String, bytes: ByteArray, libraryId: String?, category: SubmitCategory, callback: (Result<String>) -> Unit) = callback(Result.success("j"))
         override fun listJobs(callback: (Result<List<Job>>) -> Unit) = callback(Result.success(emptyList()))
         override fun getJobDetail(id: String, callback: (Result<Job>) -> Unit) = callback(Result.failure(NotStubbed()))
         override fun cancelJob(id: String, callback: (Result<Unit>) -> Unit) = callback(Result.success(Unit))
