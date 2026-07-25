@@ -35,6 +35,43 @@ public class SubmitDownloadRequest
 }
 
 /// <summary>
+/// Body of <c>POST /Jellyfetch/Downloads/{id}/Reclassify</c> — re-file a completed job's media as a
+/// different category. Field names ARE the wire contract; see docs/api.md.
+/// </summary>
+public class ReclassifyJobRequest
+{
+    /// <summary>
+    /// Gets or sets the target category: "Series" | "Movie" | "Other" (case-insensitive). Required.
+    /// "Auto" is rejected — it means "no declaration", and re-filing is itself a declaration.
+    /// </summary>
+    [Required]
+    public string Category { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets an optional explicit destination library id (the <c>Id</c> from
+    /// <c>GET /Jellyfetch/Libraries</c>). Null ⇒ the category picks the root, as at download time.
+    /// Present because "wrong library" is the sibling mistake of "wrong kind", and correcting both in
+    /// one move beats a re-file followed by a ChangeLibrary (two rescans, two chances to fail).
+    /// </summary>
+    public string? LibraryId { get; set; }
+
+    /// <summary>
+    /// Gets or sets the explicit series name to file under. Optional; beats every derived guess.
+    /// Only meaningful when <see cref="Category"/> is "Series".
+    /// </summary>
+    public string? SeriesName { get; set; }
+
+    /// <summary>Gets or sets the explicit season number. Optional (defaults to 1 for a series).</summary>
+    public int? Season { get; set; }
+
+    /// <summary>
+    /// Gets or sets the explicit episode number of the FIRST file; subsequent files number upward from
+    /// it. Optional — omit to let file-name ordinals (and then the next free slot on disk) decide.
+    /// </summary>
+    public int? Episode { get; set; }
+}
+
+/// <summary>
 /// JellyFetch REST API. The wire contract is documented in docs/api.md — keep them in sync.
 /// Auth: Jellyfin-native. Requires an elevated (admin) token / API key.
 /// </summary>
@@ -47,14 +84,17 @@ public class DownloadsController : ControllerBase
     private const long MaxTorrentFileBytes = 10 * 1024 * 1024;
 
     private readonly DownloadJobManager _manager;
+    private readonly LibraryMetadataService _library;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DownloadsController"/> class.
     /// </summary>
     /// <param name="manager">The job manager.</param>
-    public DownloadsController(DownloadJobManager manager)
+    /// <param name="library">The library/metadata bridge (job-scoped re-filing).</param>
+    public DownloadsController(DownloadJobManager manager, LibraryMetadataService library)
     {
         _manager = manager;
+        _library = library;
     }
 
     /// <summary>Cheap authenticated ping for "test connection" in clients.</summary>
@@ -261,6 +301,111 @@ public class DownloadsController : ControllerBase
         }
 
         return _manager.Delete(id) ? NoContent() : Conflict(new { Error = "Only finished jobs can be deleted. Cancel it first." });
+    }
+
+    /// <summary>
+    /// Re-files everything a completed job produced as a different category — the fix for a wrong
+    /// automatic guess, and the post-hoc manual override ("no, that's a movie").
+    ///
+    /// <para>JOB-scoped on purpose. One download can become several library items (a 3-episode pack
+    /// mis-filed as 3 movies), and correcting that item-by-item means N calls, N rescans and a client
+    /// loop that can strand the library half-converted. Here the job's own produced-file list drives ONE
+    /// validated plan: all files move together (so episode numbering comes out E01/E02/E03), every stale
+    /// library entry is dropped, and one scoped rescan runs. The plan is validated before a single byte
+    /// moves — a rejection has moved nothing.</para>
+    ///
+    /// <para>The rescan is ASYNCHRONOUS, so the response is 202 with the same
+    /// <see cref="ConvertTypeResultDto"/> the item-level ConvertType returns: rebind by polling
+    /// <c>GET /Jellyfetch/Metadata/Items/ByPath?path={ItemDirectory}</c>, never by a stale item id.</para>
+    /// </summary>
+    /// <param name="id">The completed job to re-file.</param>
+    /// <param name="request">The target category, plus optional explicit series identity/numbering.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>202 with the rescan-pending result; 400 rejected; 403 permission; 404 unknown job; 409 superseded.</returns>
+    [HttpPost("Downloads/{id}/Reclassify")]
+    [ProducesResponseType(StatusCodes.Status202Accepted)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<ConvertTypeResultDto>> Reclassify(
+        [FromRoute] Guid id,
+        [FromBody] ReclassifyJobRequest request,
+        CancellationToken cancellationToken)
+    {
+        var job = _manager.GetJob(id);
+        if (job is null)
+        {
+            return NotFound();
+        }
+
+        var category = ParseCategory(request.Category);
+        if (category is null || category == MediaCategory.Auto)
+        {
+            return BadRequest(new
+            {
+                Error = $"Unknown or unusable category '{request.Category}'. Use Series, Movie or Other. "
+                    + "Auto is not a re-filing target — it means 'no declaration', and re-filing IS a declaration.",
+            });
+        }
+
+        if (request.Season is < 0 || request.Episode is < 0)
+        {
+            return BadRequest(new { Error = "Season and Episode must be zero or positive when supplied." });
+        }
+
+        var declaration = new SeriesDeclaration
+        {
+            SeriesName = request.SeriesName,
+            Season = request.Season,
+            Episode = request.Episode,
+        };
+
+        var result = await _library
+            .ReclassifyJobAsync(
+                job,
+                category.Value,
+                _manager.CollectProducedFiles(id),
+                cancellationToken,
+                declaration.IsEmpty ? null : declaration,
+                request.LibraryId)
+            .ConfigureAwait(false);
+
+        if (result.Outcome == ConvertTypeResult.ConvertTypeOutcome.RescanPendingOutcome && result.Dto is not null)
+        {
+            // Only record the correction once the files have actually moved — a rejected re-file must
+            // leave the job exactly as it was, marker included.
+            _manager.ApplyReclassification(id, category.Value, result.Dto.MovedPaths);
+        }
+
+        return result.Outcome switch
+        {
+            ConvertTypeResult.ConvertTypeOutcome.NotFoundOutcome => NotFound(),
+            ConvertTypeResult.ConvertTypeOutcome.RejectedOutcome => BadRequest(new { Error = result.Error }),
+            ConvertTypeResult.ConvertTypeOutcome.PermissionDeniedOutcome =>
+                StatusCode(StatusCodes.Status403Forbidden, new { Error = result.Error }),
+            ConvertTypeResult.ConvertTypeOutcome.SupersededOutcome => Conflict(new { Error = result.Error }),
+            _ => Accepted(result.Dto),
+        };
+    }
+
+    /// <summary>
+    /// Confirms that an uncertain automatic classification was RIGHT: clears the job's
+    /// <c>CategoryAmbiguity</c> marker and promotes the guessed category to a declaration. Touches no
+    /// files. Without this a correctly-guessed job would carry its marker forever, and a marker that is
+    /// always on is one nobody reads.
+    /// </summary>
+    /// <param name="id">The job whose classification is being confirmed.</param>
+    /// <returns>200 with the updated job; 404 when the job is unknown.</returns>
+    [HttpPost("Downloads/{id}/ConfirmCategory")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public ActionResult<JobDto> ConfirmCategory([FromRoute] Guid id)
+    {
+        var job = _manager.ConfirmCategory(id);
+        return job is null
+            ? NotFound()
+            : Ok(JobDto.FromJob(job, _manager.GetChildren(id).Count));
     }
 
     private static MediaCategory? ParseCategory(string? category)

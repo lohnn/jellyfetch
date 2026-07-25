@@ -22,6 +22,84 @@ public enum MediaCategory
     Other
 }
 
+/// <summary>
+/// Why an automatic classification is uncertain. Closed-ish vocabulary serialized as a stable
+/// PascalCase string on the wire; clients must tolerate an unrecognized value (fall back to
+/// <see cref="ClassificationAmbiguity.Summary"/>). Backends that need a new member should propose one
+/// rather than overloading an existing meaning — <see cref="Unknown"/> is the honest escape hatch.
+/// </summary>
+public enum AmbiguityReason
+{
+    /// <summary>Files are numbered (001, 002, …) — "episode N of a series" or "item N of a box set"?</summary>
+    OrdinalNumbering,
+
+    /// <summary>Several similarly-named videos arrived in one payload with no structural evidence of kind.</summary>
+    MultipleSimilarFiles,
+
+    /// <summary>Looks episodic, but no trustworthy series name could be established to build a tree from.</summary>
+    NoSeriesEvidence,
+
+    /// <summary>No listed reason fits; the human <see cref="ClassificationAmbiguity.Summary"/> carries the meaning.</summary>
+    Unknown
+}
+
+/// <summary>
+/// A backend's admission that it GUESSED the media category and could be wrong — the "we're not
+/// confident" fact, deliberately distinct from both the user's declaration and the effective result.
+///
+/// <para>WHY A SEPARATE FACT. It cannot be derived from the categories: "no declaration + a category"
+/// is true of EVERY automatic classification, including confident ones (a clean <c>S01E03</c> scene
+/// release is not ambiguous). Deriving it would flag everything, and a marker that is always on is a
+/// marker nobody reads. "What we chose" and "how sure we are" are different facts, so they get
+/// different fields — the same judgment that split <c>DeclaredCategory</c> from <c>Category</c>.</para>
+///
+/// <para>WHY IT EXISTS AT ALL. It is what makes a smarter <see cref="MediaCategory.Auto"/> safe.
+/// Guessing on thin evidence used to be reckless because correcting a mis-file destroyed data;
+/// now that re-filing is non-destructive (<c>SafeFileMove</c> + disk-seeded episode numbering) the
+/// honest trade is: guess, place it immediately, MARK it as a guess, and make correcting it one
+/// API call. See docs/api.md "Classification ambiguity".</para>
+/// </summary>
+public class ClassificationAmbiguity
+{
+    /// <summary>Gets or sets the machine-readable reason. Defaults to <see cref="AmbiguityReason.Unknown"/>.</summary>
+    public AmbiguityReason Reason { get; set; } = AmbiguityReason.Unknown;
+
+    /// <summary>
+    /// Gets or sets ONE complete, self-contained human sentence, phrased as the question the user must
+    /// answer — e.g. <c>"3 similarly-named video files numbered 001-003 - episodes of a series, or a
+    /// numbered box set?"</c>. CONTRACT: clients render this VERBATIM. A token, code or fragment
+    /// (<c>"ORDINAL_AMBIGUOUS"</c>) is a contract violation: the consuming app deliberately keeps no
+    /// classification vocabulary of its own, so wording that drifts from the backend would drift
+    /// unnoticed. Authored by the backend that made the guess.
+    /// </summary>
+    public string Summary { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets short concrete observed facts, one per entry — ideally the file names themselves
+    /// (<c>"001 - Wayside.mp4"</c>). Rendered verbatim as bullets under <see cref="Summary"/>. The core
+    /// truncates this to <see cref="MaxEvidence"/> entries at the persistence boundary, so a backend may
+    /// emit generously. May be empty.
+    /// </summary>
+    public IReadOnlyList<string> Evidence { get; set; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Gets or sets the other plausible categories, best-first, EXCLUDING the one that was chosen —
+    /// this is what the client's one-tap fix offers. For an ordinal pack guessed as
+    /// <see cref="MediaCategory.Series"/> that is <c>[Movie]</c>. May be empty (client then offers all).
+    /// </summary>
+    public IReadOnlyList<MediaCategory> Alternatives { get; set; } = Array.Empty<MediaCategory>();
+
+    /// <summary>
+    /// Gets or sets the backend's own confidence score, 0..1, or null when it has no number.
+    /// DIAGNOSTIC ONLY — no client renders it. It exists so a parser's existing score is not thrown
+    /// away at the stage boundary (I-119), which is what makes later threshold tuning possible.
+    /// </summary>
+    public double? Confidence { get; set; }
+
+    /// <summary>The maximum number of <see cref="Evidence"/> entries persisted/served.</summary>
+    public const int MaxEvidence = 8;
+}
+
 /// <summary>A user submission as it enters the system. Exactly one of SourceUrl / TorrentFileBase64 is set.</summary>
 public class DownloadRequest
 {
@@ -180,6 +258,22 @@ public class DownloadResult
     /// (<see cref="ResolveResult"/> with multiple items), which creates N independent downloads.
     /// </summary>
     public IReadOnlyList<DownloadChild>? Children { get; set; }
+
+    /// <summary>
+    /// Gets or sets the handler's admission that <see cref="MediaMetadata.Category"/> was a GUESS it is
+    /// not confident in. Null (the default) ⇒ "confident, or the user declared" and nothing is flagged.
+    ///
+    /// <para>A handler may set this unconditionally whenever its evidence is thin: the core DISCARDS it
+    /// when the user supplied a declaration (<c>DownloadJob.DeclaredCategory != null</c>), because a
+    /// declaration is authority and a declared item is never presented back to the user as uncertain.
+    /// So handlers need not check whether a declaration was made.</para>
+    ///
+    /// <para>Placement is NOT blocked or deferred by this — the item is filed on the guess and marked.
+    /// For a post-download fan-out (<see cref="Children"/>) the ambiguity attaches to the GROUP PARENT
+    /// only, because it describes ONE placement decision and is resolved by ONE re-file of the whole
+    /// set. See docs/api.md "Classification ambiguity".</para>
+    /// </summary>
+    public ClassificationAmbiguity? Ambiguity { get; set; }
 }
 
 /// <summary>

@@ -1,9 +1,61 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Jellyfetch.Plugin.Download;
 using Jellyfetch.Plugin.Jobs;
 
 namespace Jellyfetch.Plugin.Api;
+
+/// <summary>
+/// The wire projection of a low-confidence classification (see <see cref="ClassificationAmbiguity"/>).
+/// Enums are flattened to stable PascalCase strings so an unknown future value degrades gracefully in
+/// a client instead of failing to deserialize. Field names ARE the wire contract — see docs/api.md.
+/// </summary>
+public class CategoryAmbiguityDto
+{
+    /// <summary>
+    /// Gets or sets the machine-readable reason: "OrdinalNumbering", "MultipleSimilarFiles",
+    /// "NoSeriesEvidence" or "Unknown". Clients must tolerate an unrecognized value and fall back to
+    /// <see cref="Summary"/> (it may be used for an icon, never as the only explanation).
+    /// </summary>
+    public string Reason { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets ONE complete human sentence, phrased as the question the user must answer, rendered
+    /// VERBATIM by clients. Never a token or fragment. Always non-empty when this object is present.
+    /// </summary>
+    public string Summary { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets short concrete observed facts (usually file names), rendered verbatim as bullets.
+    /// Always present, at most <see cref="ClassificationAmbiguity.MaxEvidence"/> entries, may be empty.
+    /// </summary>
+    public IReadOnlyList<string> Evidence { get; set; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Gets or sets the other plausible categories ("Movie" | "Series" | "Other"), best-first,
+    /// excluding the chosen one — the options a client's one-tap fix should offer. Always present; when
+    /// empty the client may offer all categories.
+    /// </summary>
+    public IReadOnlyList<string> Alternatives { get; set; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Gets or sets the backend's confidence 0..1, or null. DIAGNOSTIC ONLY — not for display.
+    /// </summary>
+    public double? Confidence { get; set; }
+
+    /// <summary>Projects the persisted ambiguity onto the wire, or null when there is none.</summary>
+    /// <param name="ambiguity">The persisted ambiguity, or null.</param>
+    /// <returns>The DTO, or null.</returns>
+    public static CategoryAmbiguityDto? From(ClassificationAmbiguity? ambiguity) => ambiguity is null ? null : new()
+    {
+        Reason = ambiguity.Reason.ToString(),
+        Summary = ambiguity.Summary,
+        Evidence = ambiguity.Evidence,
+        Alternatives = ambiguity.Alternatives.Select(a => a.ToString()).ToList(),
+        Confidence = ambiguity.Confidence,
+    };
+}
 
 /// <summary>
 /// The job object as served by the REST API. Field names here ARE the wire contract
@@ -75,6 +127,23 @@ public class JobDto
     /// </summary>
     public string? DeclaredCategory { get; set; }
 
+    /// <summary>
+    /// Gets or sets the "we guessed, and we're not confident" marker, with the evidence behind it.
+    /// ABSENT/null in the common case — clients must tolerate that and render nothing. Present only on
+    /// a Completed job whose <see cref="Category"/> was auto-detected on thin evidence.
+    ///
+    /// <para>There is deliberately NO companion boolean: <c>CategoryAmbiguity != null</c> IS the
+    /// boolean. And it is deliberately not derivable from the category fields — "no declaration + a
+    /// category" describes every automatic classification including the confident ones, so deriving it
+    /// would mark everything.</para>
+    ///
+    /// <para>INVARIANT: non-null here implies <see cref="DeclaredCategory"/> is null. Resolve it with
+    /// <c>POST /Jellyfetch/Downloads/{id}/Reclassify</c> (wrong guess) or
+    /// <c>POST /Jellyfetch/Downloads/{id}/ConfirmCategory</c> (right guess); both clear it. See
+    /// docs/api.md "Classification ambiguity".</para>
+    /// </summary>
+    public CategoryAmbiguityDto? CategoryAmbiguity { get; set; }
+
     /// <summary>Gets or sets the series name, for episode jobs. Null when not a known episode.</summary>
     public string? SeriesName { get; set; }
 
@@ -129,6 +198,7 @@ public class JobDto
         FinalPaths = job.FinalPaths,
         Category = job.Category?.ToString(),
         DeclaredCategory = job.DeclaredCategory?.ToString(),
+        CategoryAmbiguity = CategoryAmbiguityDto.From(job.CategoryAmbiguity),
         SeriesName = job.SeriesName,
         SeasonNumber = job.SeasonNumber,
         EpisodeNumber = job.EpisodeNumber,

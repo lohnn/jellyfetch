@@ -462,6 +462,242 @@ public sealed class LibraryMetadataService
     }
 
     /// <summary>
+    /// Re-files EVERYTHING a completed JellyFetch job produced as a different category — the resolution
+    /// path for a wrong automatic guess, and the post-hoc manual override.
+    ///
+    /// <para>WHY JOB-SCOPED RATHER THAN ITEM-SCOPED. One ambiguous download can become N library items
+    /// (a 3-episode pack mis-filed as 3 standalone movies — the reported bug). Correcting that with N
+    /// item-level <see cref="ConvertTypeAsync"/> calls means N round-trips, N rescans, N independently
+    /// failable steps, and a client loop that can strand the library half-converted. Here the job's own
+    /// <c>FinalPaths</c> are the authoritative file set, so the whole correction is ONE plan: all files
+    /// are laid out together (episode numbering therefore comes out E01/E02/E03 from a single validated
+    /// plan), every stale item is dropped, and one scoped rescan runs. The plan is fully validated
+    /// before a single byte moves, so a rejection moves nothing.</para>
+    ///
+    /// <para>Reuses the item-level machinery wholesale — <see cref="TypeConversionLayout"/> for layout +
+    /// NFO, <c>SafeFileMove</c> for never-overwrite moves, <see cref="PlacementPermissions"/> for the
+    /// write pre-flight, and the same <see cref="ConvertTypeResult"/> outcome vocabulary — so the client
+    /// reuses its existing by-PATH poll-rebind flow unchanged.</para>
+    /// </summary>
+    /// <param name="job">The completed job to re-file.</param>
+    /// <param name="targetCategory">The category to re-file as: Movie, Series or Other.</param>
+    /// <param name="files">The job's produced files (the caller supplies them, including any children's).</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="declaration">Optional explicit series identity/numbering; always beats derived evidence.</param>
+    /// <param name="libraryId">Optional explicit destination library id; null ⇒ the category picks the root.</param>
+    /// <returns>The re-ingest outcome, in the same vocabulary as convert-type.</returns>
+    public Task<ConvertTypeResult> ReclassifyJobAsync(
+        DownloadJob job,
+        MediaCategory targetCategory,
+        IReadOnlyList<string> files,
+        CancellationToken cancellationToken,
+        SeriesDeclaration? declaration = null,
+        string? libraryId = null)
+    {
+        if (job.State != JobState.Completed)
+        {
+            return Task.FromResult(ConvertTypeResult.Rejected(
+                $"Only a completed download can be re-filed; this job is {job.State}. "
+                + "Retry or cancel it instead."));
+        }
+
+        // The job's own record of what it produced is the authority — NOT a library lookup, which would
+        // miss files the scan has not indexed yet and would force us to guess how N items relate.
+        var videoFiles = files
+            .Where(p => !string.IsNullOrWhiteSpace(p)
+                && _videoExtensions.Contains(Path.GetExtension(p))
+                && File.Exists(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (videoFiles.Count == 0)
+        {
+            // Distinguish "never had any" from "already moved" the same way the item-level path does:
+            // a job that recorded paths which no longer exist has been superseded by another operation.
+            return Task.FromResult(files.Count > 0
+                ? ConvertTypeResult.Superseded(
+                    "This job's files are no longer where it recorded them — something already moved or "
+                    + "removed them, so this job's record is stale. Refresh the job list, and correct the "
+                    + "item through the library (resolve it by path via GET /Jellyfetch/Metadata/Items/ByPath).")
+                : ConvertTypeResult.Rejected(
+                    "This job produced no video files on disk, so there is nothing to re-file."));
+        }
+
+        // An explicit library id supersedes category-driven root selection — same precedence as at
+        // download time, so a correction cannot land somewhere a fresh submission never would.
+        var (targetRoot, rootError) = string.IsNullOrWhiteSpace(libraryId)
+            ? _rootResolver.Resolve(null, targetCategory)
+            : _rootResolver.ResolveById(libraryId!.Trim());
+        if (rootError is not null)
+        {
+            return Task.FromResult(ConvertTypeResult.Rejected(rootError));
+        }
+
+        // HONEST no-op guard, derived from the files themselves rather than the recorded category: if
+        // everything already lives under the target root the move would achieve nothing. Checked before
+        // the category comparison so a job whose recorded category drifted from disk still gets truth.
+        // A move is a genuine no-op only when NEITHER the root NOR the layout SHAPE would change. Root
+        // alone is not enough: Series and Movie/Other differ in shape but Movie and Other share a root,
+        // so "same root" would wrongly refuse a movie-folder → series-tree correction inside one library.
+        var shapeUnchanged = (job.Category == MediaCategory.Series) == (targetCategory == MediaCategory.Series);
+        if (shapeUnchanged && videoFiles.All(f => TypeConversionLayout.PathIsUnder(f, targetRoot!)))
+        {
+            return Task.FromResult(ConvertTypeResult.Rejected(
+                "These files already live in that library with that layout, so re-filing them would be a "
+                + "no-op. If the classification is right, confirm it with POST "
+                + $"/Jellyfetch/Downloads/{job.Id}/ConfirmCategory instead."));
+        }
+
+        try
+        {
+            PlacementPermissions.EnsureWritable(targetRoot!);
+        }
+        catch (PlacementPermissionException ex)
+        {
+            return Task.FromResult(ConvertTypeResult.PermissionDenied(ex.Message));
+        }
+
+        // Resolve the stale library items covering the CURRENT paths BEFORE moving anything — after the
+        // move these lookups would find nothing and the mis-typed entries would linger forever.
+        var staleItems = ResolveItemsCovering(videoFiles);
+
+        // Remember the source containers (for ghost-folder cleanup) while the files are still there.
+        var sourceContainers = videoFiles
+            .Select(Path.GetDirectoryName)
+            .Where(d => !string.IsNullOrWhiteSpace(d))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var sourceRoot = ResolveSourceRoot(videoFiles[0]);
+
+        var title = string.IsNullOrWhiteSpace(job.Title) ? "Untitled" : job.Title;
+
+        List<string> movedPaths;
+        string newItemDir;
+        try
+        {
+            if (targetCategory == MediaCategory.Series)
+            {
+                // The series name must not become an episode's own title (that is what produced "N
+                // one-episode series"). The job's SeriesName is the strongest non-declared evidence.
+                var seriesName = declaration?.SeriesName;
+                if (string.IsNullOrWhiteSpace(seriesName))
+                {
+                    seriesName = TypeConversionLayout.ResolveSeriesName(
+                        title,
+                        null,
+                        itemIsSeries: false,
+                        sourceContainers.Count == 1 ? sourceContainers[0] : null,
+                        sourceRoot,
+                        videoFiles,
+                        job.SeriesName);
+                }
+
+                (movedPaths, newItemDir) = LayOutAsSeries(
+                    targetRoot!,
+                    seriesName,
+                    null,
+                    videoFiles,
+                    declaration?.Season,
+                    declaration?.Episode);
+            }
+            else
+            {
+                (movedPaths, newItemDir) = LayOutAsMovie(targetRoot!, title, null, videoFiles);
+            }
+        }
+        catch (PlacementPermissionException ex)
+        {
+            return Task.FromResult(ConvertTypeResult.PermissionDenied(ex.Message));
+        }
+        catch (FileCollisionException ex)
+        {
+            // Never-overwrite: the plan is validated up front, so NOTHING moved. Report the collision
+            // verbatim — its message already names the file and tells the user how to proceed.
+            return Task.FromResult(ConvertTypeResult.Rejected(ex.Message));
+        }
+        catch (IOException ex)
+        {
+            _logger.LogError(ex, "JellyFetch: reclassify move failed for job {JobId}", job.Id);
+            return Task.FromResult(ConvertTypeResult.Rejected($"Failed to move files: {ex.Message}"));
+        }
+
+        foreach (var stale in staleItems)
+        {
+            try
+            {
+                _libraryManager.DeleteItem(stale, new DeleteOptions { DeleteFileLocation = false });
+            }
+            catch (Exception ex)
+            {
+                // The move already succeeded; a failed delete leaves a recoverable stale duplicate.
+                _logger.LogWarning(ex, "JellyFetch: reclassify could not delete old item {ItemId}", stale.Id);
+            }
+        }
+
+        string? cleanupWarning = null;
+        foreach (var container in sourceContainers)
+        {
+            cleanupWarning ??= CleanUpSourceAfterMove(container, targetRoot!, newItemDir, sourceRoot);
+        }
+
+        try
+        {
+            _libraryMonitor.ReportFileSystemChanged(newItemDir);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "JellyFetch: reclassify could not report change for {Path}", newItemDir);
+        }
+
+        _logger.LogInformation(
+            "JellyFetch: reclassified job {JobId} ({Title}) → {TargetType}; moved {Count} file(s) into {Dir}, dropped {Stale} stale item(s), rescan pending",
+            job.Id,
+            title,
+            targetCategory,
+            movedPaths.Count,
+            newItemDir,
+            staleItems.Count);
+
+        return Task.FromResult(ConvertTypeResult.RescanPending(
+            job.Id,
+            targetCategory.ToString(),
+            targetRoot!,
+            movedPaths,
+            newItemDir,
+            title,
+            cleanupWarning));
+    }
+
+    /// <summary>
+    /// Resolves the DISTINCT correctable library items (Movie/Series) that currently cover a set of
+    /// video file paths. A 3-episode pack mis-filed as 3 movies yields 3 items; the same pack correctly
+    /// filed as one series yields 1. Unindexed paths simply contribute nothing — a file the scan has not
+    /// reached yet still gets moved, it just has no stale entry to drop.
+    /// </summary>
+    /// <param name="videoFiles">The current absolute file paths.</param>
+    /// <returns>The distinct owning items.</returns>
+    private List<BaseItem> ResolveItemsCovering(IReadOnlyList<string> videoFiles)
+    {
+        var byId = new Dictionary<Guid, BaseItem>();
+
+        foreach (var file in videoFiles)
+        {
+            var found = _libraryManager.FindByPath(file, isFolder: false)
+                ?? _libraryManager.FindByPath(file, isFolder: null);
+            if (found is null)
+            {
+                continue;
+            }
+
+            var correctable = PromoteToCorrectable(found);
+            byId.TryAdd(correctable.Id, correctable);
+        }
+
+        return byId.Values.ToList();
+    }
+
+    /// <summary>
     /// The shared destructive re-ingest used by BOTH convert-type and change-library: stale-item guard →
     /// no-op guard → collect files → per-library write pre-flight (W-049) → lay out under the target root
     /// → delete old DB item (files kept) → trigger scoped rescan. Returns the same

@@ -91,6 +91,7 @@ is sufficient on its own. Unauthenticated → `401`; non-elevated user token →
 | `FinalPaths` | string[] | Absolute library paths after completion. |
 | `Category` | string \| null | **Resolved / EFFECTIVE** media category: `"Movie"`, `"Series"`, or `"Other"` — what the item was actually placed as. **Additive/optional — always tolerate `null`/absent.** Null until the backend classifies the item (queued/resolving/downloading jobs, torrents that don't classify, and jobs from before this field existed). Populated at completion from the backend's resolution. The internal `"Auto"` placeholder is **never** emitted here — an unclassified job is `null`, not `"Auto"`. When null, a client may fall back to inferring from `SeriesName`/`EpisodeNumber` (series ⇒ `SeriesName` set; movie ⇒ both null). |
 | `DeclaredCategory` | string \| null | The user's **original declaration** at submit: `"Movie"`, `"Series"`, or `"Other"`, or `null` when the user submitted with `"Auto"` (no declaration — the common case). **Additive/optional.** Lets a client tell **declaration** from **guess**: if `DeclaredCategory == Category` the user's declaration was honored; if `DeclaredCategory` is `null` but `Category` is set, the category was auto-detected; if they differ, a backend re-classified against the declaration. Inherited by fan-out children. This is the wire-level answer to "did the user say Series, or did we guess Series?" |
+| `CategoryAmbiguity` | object \| null | The **"we guessed and we're not confident" marker**, with the evidence behind it — see **[Classification ambiguity](#classification-ambiguity-we-guessed-confirm)** below. **Absent/null in the common case** (tolerate that, render nothing). Present only on a `Completed` job whose `Category` was auto-detected on thin evidence. **Its non-null presence IS the "ambiguous" boolean** — there is deliberately no companion flag, and it is not derivable from the category fields. INVARIANT: when present, `DeclaredCategory` is `null` (a user declaration is never presented back as uncertain). The item is **placed anyway** (on the guess) — this marks it, it does not hold it. |
 | `SeriesName` | string \| null | Series name for episode jobs (e.g. `"Abbormästarna"`). Null when not a known episode. Populated at completion from the backend's `--nfo` probe. |
 | `SeasonNumber` | number \| null | Season number when known. **SVT quirk:** for SVT content this carries the **YEAR** (e.g. `2024`) — that's how SVT dates its shows; render it verbatim, do not treat as a 1-based season. |
 | `EpisodeNumber` | number \| null | Episode number within the season (e.g. `2`). Null when unknown. |
@@ -133,10 +134,17 @@ Body (`Content-Type: application/json`):
 ```
 
 - `Url` (required): `http(s)://...` or `magnet:?...`.
-- `Category` (optional): `"Auto"` (default) | `"Series"` | `"Movie"` | `"Other"` — case-insensitive
-  user **hint**; backends may refine it during resolve. Note this **request** hint accepts `"Auto"`,
-  whereas the **resolved** `Category` on the returned Job never does (it is `null` until classified,
-  then one of `"Movie"`/`"Series"`/`"Other"` — see the Job field table above).
+- `Category` (optional): `"Auto"` (default) | `"Series"` | `"Movie"` | `"Other"` — case-insensitive.
+  A non-`Auto` value is a **DECLARATION, not a hint**: it outranks every automatic classification for
+  both the library root and the layout, and it suppresses the `CategoryAmbiguity` marker (a user who
+  declared a category is never told we were unsure). `"Auto"` — or omitting the field entirely, or
+  sending `null`/empty — means *no declaration*: the backend classifies freely and may flag a
+  low-confidence guess. An unrecognised value is a `400`, never silently ignored.
+  Note this **request** field accepts `"Auto"`, whereas the **resolved** `Category` on the returned Job
+  never does (it is `null` until classified, then one of `"Movie"`/`"Series"`/`"Other"` — see the Job
+  field table above). This is the **pre-download manual override**; the **post-download** override is
+  [`Reclassify`](#resolving-an-ambiguity-live), which works on any completed job whether or not it was
+  ever flagged.
 - `LibraryId` (optional, **[LIVE]** — honored by placement): explicit placement target, the
   `Id` from `GET /Jellyfetch/Libraries`. When set it supersedes category-driven root selection. See
   **[Library-driven placement (v2 contract)](#library-driven-placement-v2-contract--contract-owner-publication-phased)**
@@ -208,6 +216,131 @@ failed/cancelled children. No body.
 Removes a **terminal** job from history (group parents remove children too). Never deletes
 downloaded media files.
 `204` on success · `404` unknown · `409` still active (cancel first).
+
+## Classification ambiguity ("we guessed — confirm?")
+
+When a submission is `Auto` (no `DeclaredCategory`) and a backend cannot **prove** the media kind from
+the payload — the classic case is a torrent of bare-ordinal files (`001 - Foo.mp4`, `002 - Foo.mp4`),
+where "episodes of a series" and "items of a numbered box set" are genuinely indistinguishable — the
+plugin does **not** ask the user a yes/no question up front and it does **not** hold the download.
+
+### Decision: PLACE, then flag (never HOLD)
+
+An ambiguous item is **placed immediately** on the backend's best guess and **marked** with a
+`CategoryAmbiguity` object; the user settles it *after the fact*, in place, with one call. Rationale
+(the trade only became correct once re-filing was made non-destructive):
+
+- **A hold would risk the payload.** Staging is purged on job failure/cancel, and a torrent is
+  expensive-to-impossible to re-acquire (seeders vanish; an archival release may have had one). A
+  "hold pending decision" that can expire/fail/clean-up would **destroy a completed multi-GB transfer**
+  on an unanswered prompt. That asymmetry is specific to torrents.
+- **Being wrong is now cheap.** Correction re-ingests safely (see ConvertType / ChangeLibrary:
+  `SafeFileMove` + disk-seeded episode numbering, `409 Superseded`, by-PATH rebind — W-066). Act-then-
+  correct strictly dominates wait-then-act.
+- **A held job is invisible.** A placed-but-flagged item appears in the library and is correctable in
+  place; a held one lives only in a dashboard the user may never open → "held" realistically means
+  "forgotten forever", which is worse than a correctable misfile.
+
+So there is **no new job state and no "held" status**. Ambiguity is a property of a **`Completed`**
+job. `State` stays `Completed`; the item is on disk and scanned.
+
+### The `CategoryAmbiguity` object (on the Job)
+
+Present only when the guess was low-confidence (else the field is **absent/null**). Its **presence is
+the boolean** — there is no separate flag, and it is deliberately not derivable from the category
+fields ("no declaration + a category" is true of *every* automatic classification, including confident
+ones). INVARIANT: when present, `DeclaredCategory` is `null`.
+
+```json
+{
+  "Reason": "OrdinalNumbering",
+  "Summary": "3 similarly-named video files numbered 001–003, ~700 MB each, in one folder — episodes of a series, or a numbered box set?",
+  "Evidence": ["001 - Wayside.mp4", "002 - Wayside.mp4", "003 - Wayside.mp4"],
+  "Alternatives": ["Movie"],
+  "Confidence": 0.55
+}
+```
+
+| Field | Type | Notes |
+|---|---|---|
+| `Reason` | string | Machine-readable: `"OrdinalNumbering"`, `"MultipleSimilarFiles"`, `"NoSeriesEvidence"`, `"Unknown"`. **Tolerate unknown values** (future-additive) and fall back to `Summary`. Use for an icon at most, never as the only explanation. |
+| `Summary` | string | **ONE complete human sentence, phrased as the question the user must answer.** Rendered **verbatim** — never a token/fragment. Authored by the backend that guessed; the app keeps no classification vocabulary of its own. Always non-empty when the object is present. |
+| `Evidence` | string[] | Short concrete observed facts (usually the file names), rendered verbatim as bullets under `Summary`. At most 8 entries (server-truncated). May be empty. |
+| `Alternatives` | string[] | The other plausible categories, best-first, **excluding** the chosen one — what a one-tap fix should offer. For an ordinal pack placed as `Series`, `["Movie"]`. May be empty (then offer all). |
+| `Confidence` | number \| null | Backend's 0..1 score. **DIAGNOSTIC ONLY — do not display.** Kept so a parser's score isn't discarded at the stage boundary (enables later threshold tuning). |
+
+**Client affordance:** show a "we guessed — confirm?" prompt exactly when `CategoryAmbiguity != null`.
+Render `Summary` verbatim + `Evidence` bullets; offer `Alternatives` (or all categories) as the fix,
+plus a "keep it" confirm. Do **not** invent your own wording for the question.
+
+### Resolving an ambiguity **[LIVE]**
+
+Two endpoints, both clear `CategoryAmbiguity`, both require an elevated token. Both are **job-scoped,
+not item-scoped** — see the box below for why that matters.
+
+- `POST /Jellyfetch/Downloads/{id}/ConfirmCategory` — **the guess was right.** No body. Clears the
+  marker and promotes the guessed `Category` to `DeclaredCategory` (confirming *is* declaring, so a
+  later `Retry` re-downloads with the right declaration instead of repeating the coin-flip). Moves no
+  files. **Idempotent** — confirming an already-confirmed or never-ambiguous job is a successful no-op.
+  `200` with the updated Job · `404` unknown job.
+- `POST /Jellyfetch/Downloads/{id}/Reclassify` — **the guess was wrong.** Body:
+
+  ```json
+  { "Category": "Series", "LibraryId": "<optional>",
+    "SeriesName": "<optional>", "Season": 1, "Episode": 1 }
+  ```
+
+  | Field | Type | Notes |
+  |---|---|---|
+  | `Category` | string | **Required.** `"Series"` \| `"Movie"` \| `"Other"`. `"Auto"` is rejected — it means *no declaration*, and re-filing is itself a declaration. |
+  | `LibraryId` | string? | Optional explicit destination library (`Id` from `GET /Jellyfetch/Libraries`); supersedes category-driven root selection, exactly as at submit time. "Wrong library" is the sibling mistake of "wrong kind", and fixing both in one move beats re-file-then-ChangeLibrary (two rescans, two chances to fail). |
+  | `SeriesName` | string? | Optional explicit series to file under; beats every derived guess. Only meaningful for `"Series"`. |
+  | `Season` | int? | Optional explicit season (defaults to 1 for a series). |
+  | `Episode` | int? | Optional explicit episode number of the **first** file; later files number upward from it. Omit to let file-name ordinals — then the next free slot on disk — decide. |
+
+  Returns the **same `ConvertTypeResultDto`** as `ConvertType` (`Status: "RescanPending"`, `MovedPaths`,
+  `ItemDirectory`, `Title`, `Warning`), so clients **reuse their existing by-PATH poll-rebind flow
+  unchanged**: poll `GET /Jellyfetch/Metadata/Items/ByPath?path={ItemDirectory}` until `200`. On success
+  the job's `Category`, `DeclaredCategory` and `FinalPaths` are updated and the marker is cleared.
+  `202 Accepted` · `400` rejected (bad category / no-op / collision) · `403` permission · `404` unknown
+  job · `409` stale — the job's recorded files are gone, something already moved them.
+
+> **Why job-scoped and not item-scoped.** One ambiguous download can become **N library items** (a
+> 3-episode pack mis-filed as 3 standalone movies — the reported bug). Correcting that with N
+> item-level `ConvertType` calls means N round-trips, N rescans, N independently-failable steps, and a
+> client loop that can strand the library half-converted. `Reclassify` instead drives **one validated
+> plan** off the job's own produced-file list (its `FinalPaths` plus every child's): all files are laid
+> out together — so episode numbering comes out `E01`/`E02`/`E03` — every stale library entry is
+> dropped, and **one** scoped rescan runs. The plan is validated *before a single byte moves*, so a
+> rejection has moved nothing. Clients never pivot job→item and never loop.
+
+The item-level `POST /Jellyfetch/Metadata/Items/{itemId}/ConvertType` / `.../ChangeLibrary` remain
+unchanged and are still the right tool for the **browse-the-library** correction page. For anything
+reached from a **job row**, use `Reclassify`.
+
+**`Reclassify` is also the post-download manual override.** It does not require the job to be flagged:
+"I know better, file this as a Movie" on a confidently-classified job is the same call. The pre-download
+override is the `Category` field on submit. Both write `DeclaredCategory`, so the two overrides and the
+ambiguity resolution all converge on one concept — *the user has declared the kind* — rather than
+three parallel mechanisms.
+
+### Backend contract (`DownloadResult.Ambiguity`)
+
+Backends emit ambiguity into `DownloadResult.Ambiguity` (`ClassificationAmbiguity`) at completion — the
+same shape as the DTO above (enum `AmbiguityReason` + `Summary` + `Evidence[]` + `Alternatives[]` +
+`Confidence`). Rules the core enforces so backends don't have to:
+
+- **Placement is never blocked/deferred** by ambiguity — the item is filed on the guess and marked.
+- **The declaration invariant is enforced in the core:** if the user declared a category
+  (`DeclaredCategory != null`), the core **drops** any backend ambiguity — a declared item is never
+  presented back as uncertain. So a backend may set `Ambiguity` unconditionally on thin evidence.
+- **Fan-out:** for a post-download season-pack fan-out, attach ambiguity to the **group parent only**
+  (it describes ONE placement decision, resolved by ONE re-file of the whole set) — children don't each
+  nag about the same guess.
+- **Confidence "Strength" mapping:** the backend's `Confident | Ambiguous | None` maps to **presence**:
+  emit `Ambiguity` **only** for `Ambiguous`; `Confident`/`None` ⇒ leave it null. There is no `Strength`
+  field on the wire — null-vs-present carries it. `Evidence` is **free-text strings** rendered verbatim
+  (not structured key/value) — the deliberate choice, so the app displays the backend's words as-is.
 
 ## Metadata correction
 

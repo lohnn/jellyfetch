@@ -115,6 +115,22 @@ public class DownloadJob
     /// </summary>
     public MediaCategory? DeclaredCategory { get; set; }
 
+    /// <summary>
+    /// Gets or sets the record that <see cref="Category"/> was a low-confidence GUESS, with the evidence
+    /// behind it. Null (the common case) ⇒ the classification is confident or was declared.
+    ///
+    /// <para>INVARIANT: when <see cref="DeclaredCategory"/> is non-null this is ALWAYS null — a
+    /// declaration is authority, so a declared item is never flagged as uncertain. The manager enforces
+    /// it at the completion boundary rather than trusting each backend.</para>
+    ///
+    /// <para>Set at the Processing→Completed transition alongside <see cref="Category"/> and
+    /// <see cref="FinalPaths"/>, so it is a property of a FINISHED job and never appears mid-download.
+    /// For a post-download fan-out it lives on the group PARENT only; children do not inherit it (one
+    /// marker per decision, resolved by one re-file of the whole set). Cleared on a successful
+    /// Reclassify/ConfirmCategory. Additive/POCO — round-trips through the job store.</para>
+    /// </summary>
+    public ClassificationAmbiguity? CategoryAmbiguity { get; set; }
+
     /// <summary>Gets or sets the series name, when the completed media is an episode (from DownloadResult.Metadata).</summary>
     public string? SeriesName { get; set; }
 
