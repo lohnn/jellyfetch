@@ -31,16 +31,25 @@ public class DownloadRequest
     /// <summary>Gets or sets the raw .torrent file content, base64-encoded. Null for URL submissions.</summary>
     public string? TorrentFileBase64 { get; set; }
 
-    /// <summary>Gets or sets the user's category hint. Backends may override during resolve.</summary>
+    /// <summary>
+    /// Gets or sets the user's category DECLARATION (was called a "hint", and was inert). When it is not
+    /// <see cref="MediaCategory.Auto"/> it OUTRANKS every automatic classification: the core stamps it onto
+    /// each resolved <see cref="DownloadItem.Category"/> (so handlers read it in ExecuteAsync), it is
+    /// preserved on the job as <c>DeclaredCategory</c>, and it is passed to
+    /// <see cref="IMediaPlacer.PlaceAsync"/> where it decides the library root and the fallback layout.
+    /// <see cref="MediaCategory.Auto"/> ⇒ no declaration; the backend classifies freely.
+    /// </summary>
     public MediaCategory CategoryHint { get; set; } = MediaCategory.Auto;
 
     /// <summary>
     /// Gets or sets the optional explicit placement-library id (the <c>Id</c> from
     /// <c>GET /Jellyfetch/Libraries</c> — a Jellyfin <c>VirtualFolderInfo.ItemId</c>). When set it
-    /// supersedes category-driven root selection at placement time. GATED contract field (see
-    /// docs/api.md "Library-driven placement (v2 contract)"): persisted with the job so wiring can land
-    /// incrementally, but placement does not yet consult it. Null ⇒ category-driven placement (today's
-    /// behavior). Part of the shared contract — treat renames as breaking.
+    /// supersedes category-driven root selection at placement time. WIRED AND HONORED (the earlier
+    /// "persisted but not yet consulted" note is obsolete): it is threaded to
+    /// <see cref="IMediaPlacer.PlaceAsync"/> and resolved by <c>NaiveMediaPlacer</c>. It selects the
+    /// ROOT only — the LAYOUT keys off the category, so an explicit library cannot fix a
+    /// series-vs-movie layout problem and is not a substitute for <see cref="CategoryHint"/>.
+    /// Null ⇒ category-driven root selection. Part of the shared contract — treat renames as breaking.
     /// </summary>
     public string? LibraryId { get; set; }
 }
@@ -70,7 +79,24 @@ public class DownloadItem
     /// <summary>Gets or sets the raw .torrent content, base64-encoded, if this item came from a file upload.</summary>
     public string? TorrentFileBase64 { get; set; }
 
-    /// <summary>Gets or sets the category as classified during resolve.</summary>
+    /// <summary>
+    /// Gets or sets this item's category. CONTRACT (changed — this field used to be write-only):
+    ///
+    /// <para>A handler may set it during <see cref="IDownloadHandler.ResolveAsync"/> to record its own
+    /// classification, but after resolve the CORE overwrites it with the user's declared
+    /// <see cref="DownloadRequest.CategoryHint"/> whenever that is not <see cref="MediaCategory.Auto"/>.
+    /// So by the time <see cref="IDownloadHandler.ExecuteAsync"/> receives the item, a non-Auto value is
+    /// an authoritative USER DECLARATION and handlers are expected to READ it and honor it — that is what
+    /// makes <c>POST /Jellyfetch/Downloads {"Category":"Series"}</c> actually do something.</para>
+    ///
+    /// <para>Why the declaration matters: an ordinal-only file name (<c>001 - Foo.mp4</c>) is irreducibly
+    /// ambiguous between "episode N of a series" and "item N of a numbered box set", and no filename
+    /// evidence can settle it. So the user's declaration selects the KIND and the backend's parser
+    /// supplies the NUMBER. A guess GATED by a declaration is safe; the same guess ungated would newly
+    /// mis-file numbered movie box sets as series.</para>
+    ///
+    /// <para>Persisted verbatim with the job, so it survives retry/restart.</para>
+    /// </summary>
     public MediaCategory Category { get; set; } = MediaCategory.Auto;
 
     /// <summary>

@@ -39,10 +39,22 @@ public class NaiveMediaPlacer : IMediaPlacer
     }
 
     /// <inheritdoc />
-    public Task<PlacementResult> PlaceAsync(DownloadResult result, string stagingDirectory, string? libraryId, CancellationToken cancellationToken)
+    public Task<PlacementResult> PlaceAsync(
+        DownloadResult result,
+        string stagingDirectory,
+        string? libraryId,
+        MediaCategory? declaredCategory,
+        CancellationToken cancellationToken)
     {
         var metadata = result.Metadata;
-        var category = metadata.Category == MediaCategory.Auto ? MediaCategory.Other : metadata.Category;
+
+        // DECLARATION BEATS GUESS. declaredCategory is the user's submitted Category (Auto already
+        // normalized to null upstream); metadata.Category is what the backend recomputed during
+        // ExecuteAsync. When the user said something explicit, that is the category — for the library
+        // ROOT and for the fallback layout below. Previously only metadata.Category existed here, which
+        // is why a declared "Series" could still be filed into the movies root.
+        var category = NormalizeDeclared(declaredCategory)
+            ?? (metadata.Category == MediaCategory.Auto ? MediaCategory.Other : metadata.Category);
 
         // Resolve the library root live from the user's Jellyfin libraries (W-065): an explicit
         // libraryId wins, else the category picks the first matching-type library. A null root carries a
@@ -113,6 +125,15 @@ public class NaiveMediaPlacer : IMediaPlacer
         return Task.FromResult(new PlacementResult { FinalPaths = finalPaths, LibraryRootUsed = root });
     }
 
+    /// <summary>
+    /// Treats the internal <see cref="MediaCategory.Auto"/> placeholder as "no declaration" so a caller
+    /// that forwards a raw <c>CategoryHint</c> cannot accidentally declare "Auto" and defeat detection.
+    /// </summary>
+    /// <param name="declared">The declared category, possibly Auto or null.</param>
+    /// <returns>The declaration, or null when there isn't one.</returns>
+    private static MediaCategory? NormalizeDeclared(MediaCategory? declared)
+        => declared is null || declared == MediaCategory.Auto ? null : declared;
+
     private static string MovieFolderName(MediaMetadata metadata)
         => metadata.Year.HasValue
             ? string.Format(CultureInfo.InvariantCulture, "{0} ({1})", metadata.Title, metadata.Year.Value)
@@ -135,102 +156,16 @@ public class NaiveMediaPlacer : IMediaPlacer
     /// </summary>
     private static string? MoveFile(string source, string target)
     {
-        var targetDir = Path.GetDirectoryName(target)!;
-        try
-        {
-            Directory.CreateDirectory(targetDir);
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            throw PlacementPermissions.Denied(targetDir, ex);
-        }
+        // The whole move (directory creation, collision policy, cross-device fallback) lives in
+        // SafeFileMove so exactly one implementation of "never clobber" exists in the plugin. Policy:
+        //   • tvshow.nfo → SkipIfExists (write-once shared sidecar; identical body, I-139)
+        //   • everything else → UniqueSuffix (bulk placement; a same-named different file gets " (1)")
+        // Neither policy can overwrite — see SafeFileMove's class remarks for why that matters.
+        var policy = Path.GetFileName(target).Equals(WriteIfAbsentFileName, StringComparison.OrdinalIgnoreCase)
+            ? FileCollisionPolicy.SkipIfExists
+            : FileCollisionPolicy.UniqueSuffix;
 
-        // (A) Write-once, skip-if-exists for the series-level tvshow.nfo. The existing file is
-        // guaranteed identical (title-only body resolved once per series), so this loses nothing.
-        // Skip => success, no duplicate, no throw, and do NOT count it as a placed path.
-        if (File.Exists(target)
-            && Path.GetFileName(target).Equals(WriteIfAbsentFileName, StringComparison.OrdinalIgnoreCase))
-        {
-            // Drop the redundant staging copy so no partial/orphan file lingers.
-            TryDeleteSource(source);
-            return null;
-        }
-
-        // (B) General collision handling: find a genuinely free " (1)", " (2)", ... slot, re-checking
-        // File.Exists each iteration (the old code appended " (1)" exactly once and never re-checked,
-        // so a third colliding file threw). A genuinely different same-named file gets a unique name
-        // rather than being clobbered — that's why we don't blanket-overwrite here.
-        target = ResolveUniqueTarget(target, targetDir);
-
-        // Move works across filesystems on .NET only via copy+delete; File.Move throws IOException
-        // for a cross-device rename, so fall back to copy. The target is already a resolved unique
-        // path, so a benign already-exists shouldn't occur — but keep the fallback robust regardless.
-        try
-        {
-            File.Move(source, target);
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            // The target directory exists but the Jellyfin service user cannot write into it.
-            throw PlacementPermissions.Denied(targetDir, ex);
-        }
-        catch (IOException)
-        {
-            try
-            {
-                // overwrite: true is safe here because the target was just resolved to a free slot
-                // (or is the write-if-absent file we already decided to place). This avoids the old
-                // bug where File.Copy(overwrite: false) re-threw an uncaught IOException on collision.
-                File.Copy(source, target, overwrite: true);
-                File.Delete(source);
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                throw PlacementPermissions.Denied(targetDir, ex);
-            }
-        }
-
-        return target;
-    }
-
-    private static string ResolveUniqueTarget(string target, string targetDir)
-    {
-        if (!File.Exists(target))
-        {
-            return target;
-        }
-
-        var stem = Path.GetFileNameWithoutExtension(target);
-        var ext = Path.GetExtension(target);
-        for (var i = 1; ; i++)
-        {
-            var candidate = Path.Combine(
-                targetDir,
-                string.Format(CultureInfo.InvariantCulture, "{0} ({1}){2}", stem, i, ext));
-            if (!File.Exists(candidate))
-            {
-                return candidate;
-            }
-        }
-    }
-
-    private static void TryDeleteSource(string source)
-    {
-        try
-        {
-            if (File.Exists(source))
-            {
-                File.Delete(source);
-            }
-        }
-        catch (IOException)
-        {
-            // best effort; core cleans the whole staging dir on completion/failure.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // best effort
-        }
+        return SafeFileMove.Move(source, target, policy);
     }
 
     private static string Sanitize(string name)

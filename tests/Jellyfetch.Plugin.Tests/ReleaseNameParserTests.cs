@@ -252,4 +252,96 @@ public class ReleaseNameParserTests
         Assert.True(ep.Confidence >= pack.Confidence);
         Assert.True(pack.Confidence >= 0.5);
     }
+
+    // ==== ORDINAL recognition (CC / archive.org naming) =====================
+    // These names carry NO scene markers. Before this existed they all parsed to
+    // Unknown/0.25 with no usable numbering, which is what filed a CC series flat
+    // into the Movies library as N standalone "movies".
+
+    [Theory]
+    [InlineData("001 - Wayside Christmas", 1)]
+    [InlineData("002 - Bad News Bus", 2)]
+    [InlineData("017 - Something Else", 17)]
+    [InlineData("01 Foo", 1)]
+    [InlineData("1 - Foo", 1)]
+    [InlineData("Wayside 001", 1)]
+    [InlineData("Wayside - 001 - Foo", 1)]
+    [InlineData("Episode 1 - Foo", 1)]
+    [InlineData("Episode 01 - Foo", 1)]
+    [InlineData("Ep 1 - Foo", 1)]
+    [InlineData("Ep. 7 - Foo", 7)]
+    [InlineData("Part 1 - Foo", 1)]
+    [InlineData("Pt 3 - Foo", 3)]
+    public void ExtractsOrdinalFromNonSceneNames(string name, int expected)
+    {
+        var r = ReleaseNameParser.Parse(name);
+        Assert.Equal(expected, r.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("001 - Wayside Christmas")]
+    [InlineData("01 Foo")]
+    [InlineData("Episode 1 - Foo")]
+    [InlineData("Wayside 001")]
+    public void OrdinalNeverPromotesKindOrConfidence(string name)
+    {
+        // THE GATE. An ordinal is not an episode claim: ordinal-only naming is ambiguous between
+        // "episode N" and "item N of a numbered collection". So Kind must stay Unknown and the
+        // confidence must stay below the 0.5 trust gate every caller applies. If this test ever
+        // fails, an undeclared numbered movie box set is about to be mis-filed as a series.
+        var r = ReleaseNameParser.Parse(name);
+        Assert.Equal(ReleaseKind.Unknown, r.Kind);
+        Assert.True(r.Confidence < 0.5, $"ordinal must not raise confidence, got {r.Confidence}");
+        Assert.Empty(r.Episodes);
+    }
+
+    [Fact]
+    public void LeadingOrdinalIsStrippedFromTheDisplayTitle()
+    {
+        var r = ReleaseNameParser.Parse("001 - Wayside Christmas.mp4");
+        Assert.Equal(1, r.Ordinal);
+        Assert.Equal("Wayside Christmas", r.Title);
+    }
+
+    // ---- Ordinal extraction must NOT fire on things that aren't ordinals ----
+
+    [Theory]
+    [InlineData("2001.A.Space.Odyssey.1968.1080p.BluRay")] // 4-digit year-like leading number
+    [InlineData("Blade.Runner.2049.2017.2160p.UHD")]       // year in title AND release year
+    [InlineData("Interstellar.2014.1080p.WEB")]
+    public void YearsAreNeverReadAsOrdinals(string name)
+    {
+        var r = ReleaseNameParser.Parse(name);
+        Assert.Equal(ReleaseKind.Movie, r.Kind);
+        Assert.Null(r.Ordinal); // movies never reach the ordinal fallback at all
+    }
+
+    [Theory]
+    [InlineData("Show.Name.S01E02.1080p.WEB.x264-GRP")]
+    [InlineData("The.Sopranos.S02.1080p.BluRay.x265")]
+    [InlineData("Show.Name.1x04.HDTV")]
+    public void ClassifiedNamesNeverReachOrdinalExtraction(string name)
+    {
+        // Structural guarantee: ordinal extraction lives only in the final Unknown fallback, so
+        // anything that already classifies is untouched by it. This is why the change is
+        // regression-free by construction rather than by exhaustive testing.
+        var r = ReleaseNameParser.Parse(name);
+        Assert.NotEqual(ReleaseKind.Unknown, r.Kind);
+        Assert.Null(r.Ordinal);
+    }
+
+    [Fact]
+    public void QualityTagsAreNotMistakenForOrdinals()
+    {
+        // "720p" / "264" / "5.1" must never become an episode number.
+        Assert.Null(ReleaseNameParser.Parse("Some.Clip.720p.x264.DD5.1").Ordinal);
+    }
+
+    [Fact]
+    public void ZeroAndOutOfRangeOrdinalsAreRejected()
+    {
+        Assert.Null(ReleaseNameParser.Parse("000 - Nope").Ordinal);
+        Assert.Null(ReleaseNameParser.Parse("Wayside").Ordinal);
+        Assert.Null(ReleaseNameParser.Parse("Some Title Without Numbers").Ordinal);
+    }
 }

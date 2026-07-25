@@ -289,21 +289,30 @@ public sealed class TorrentDownloadHandler : IDownloadHandler, IDisposable
         // then refine per-file for season packs.
         var top = ReleaseNameParser.Parse(torrentName);
 
+        // The USER'S DECLARATION. Category rides on the DownloadItem from submission
+        // (request.CategoryHint -> item.Category at ResolveAsync), and ExecuteAsync hands us that
+        // item — so the declaration is already here and needs no contract change to consume. This is
+        // what lets ordinal-named payloads ("001 - Foo.mp4", the CC/archive.org convention) be laid
+        // out as episodes: the declaration answers "is this a series?", which no filename can.
+        var intent = item.Category == MediaCategory.Series
+            ? SeriesIntent.Declared
+            : SeriesIntent.Undeclared;
+
         var videoFiles = payloadFiles
             .Where(p => VideoExtensions.Contains(Path.GetExtension(p)))
             .ToList();
 
         // Season pack: the torrent parses as a season pack OR there are multiple distinct
         // episodes among the video files. Lay each episode out itself.
-        if (videoFiles.Count > 1 && LooksEpisodic(top, videoFiles))
+        if (videoFiles.Count > 1 && LooksEpisodic(top, videoFiles, intent))
         {
-            return BuildSeasonPackResult(top, videoFiles, stagingDirectory);
+            return BuildSeasonPackResult(top, videoFiles, stagingDirectory, intent);
         }
 
-        return BuildSingleResult(top, payloadFiles, torrentName);
+        return BuildSingleResult(top, payloadFiles, torrentName, intent);
     }
 
-    private static bool LooksEpisodic(ParsedRelease top, IReadOnlyList<string> videoFiles)
+    private static bool LooksEpisodic(ParsedRelease top, IReadOnlyList<string> videoFiles, SeriesIntent intent)
     {
         if (top.Kind is ReleaseKind.SeasonPack or ReleaseKind.Episode)
         {
@@ -313,20 +322,39 @@ public sealed class TorrentDownloadHandler : IDownloadHandler, IDisposable
         // If most video files individually parse as episodes, treat as a pack.
         var episodic = videoFiles.Count(f =>
             ReleaseNameParser.Parse(Path.GetFileNameWithoutExtension(f)).Kind == ReleaseKind.Episode);
-        return episodic >= 2;
+        if (episodic >= 2)
+        {
+            return true;
+        }
+
+        // DECLARATION-GATED: ordinal-only names ("001 - Foo") count as episodic evidence only when
+        // the user declared a series. Without that declaration this stays false, so a numbered movie
+        // box set is never silently promoted to a series — the whole point of the gate.
+        if (intent == SeriesIntent.Declared)
+        {
+            var ordinals = videoFiles.Count(f =>
+                ReleaseNameParser.Parse(Path.GetFileNameWithoutExtension(f)).Ordinal.HasValue);
+            if (ordinals >= 2)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static DownloadResult BuildSeasonPackResult(
         ParsedRelease top,
         IReadOnlyList<string> videoFiles,
-        string stagingDirectory)
+        string stagingDirectory,
+        SeriesIntent intent)
     {
         var seriesName = string.IsNullOrWhiteSpace(top.Title) ? "Unknown" : top.Title;
 
         // One pure computation drives BOTH the physical layout and the child fan-out, so they can
         // never disagree: each episode's RelativePath is simultaneously the staging-relative move
         // target (PreLaidOut) and the library-relative path the manager resolves for its child rows.
-        var episodes = SeasonPackChildBuilder.Build(top, videoFiles);
+        var episodes = SeasonPackChildBuilder.Build(top, videoFiles, intent);
 
         var finalFiles = new List<string>(episodes.Count);
         foreach (var episode in episodes)
@@ -358,12 +386,37 @@ public sealed class TorrentDownloadHandler : IDownloadHandler, IDisposable
         };
     }
 
-    private static DownloadResult BuildSingleResult(ParsedRelease parsed, IReadOnlyList<string> files, string torrentName)
+    private static DownloadResult BuildSingleResult(
+        ParsedRelease parsed,
+        IReadOnlyList<string> files,
+        string torrentName,
+        SeriesIntent intent)
     {
         // Low confidence → route to the fallback (Other) root rather than mis-file.
         var trustworthy = parsed.Confidence >= 0.5;
 
         var metadata = new MediaMetadata { Title = FallbackTitle(parsed, torrentName) };
+
+        // A DECLARED series that the filename couldn't classify: honor the declaration rather than
+        // dumping it in the fallback root. An ordinal (if present) supplies the episode number; when
+        // there is none we still file it as a series but leave the episode unset, so the placer keeps
+        // the original file name instead of inventing a number.
+        if (intent == SeriesIntent.Declared && !(trustworthy && parsed.Kind == ReleaseKind.Episode))
+        {
+            metadata.Category = MediaCategory.Series;
+            metadata.SeriesName = FallbackTitle(parsed, torrentName);
+            metadata.SeasonNumber = parsed.Season ?? 1;
+            metadata.EpisodeNumber = parsed.Episodes.Count > 0 ? parsed.Episodes[0] : parsed.Ordinal;
+            metadata.Title = metadata.SeriesName;
+            metadata.Year = parsed.Year;
+
+            return new DownloadResult
+            {
+                Files = files,
+                PreLaidOut = false, // the core placer's Series scheme is correct for a single episode
+                Metadata = metadata,
+            };
+        }
 
         if (trustworthy && parsed.Kind == ReleaseKind.Episode)
         {
@@ -433,9 +486,13 @@ public sealed class TorrentDownloadHandler : IDownloadHandler, IDisposable
             return;
         }
 
+        // NEVER delete an existing target. SeasonPackChildBuilder already guarantees distinct
+        // destinations, so a collision here means an assumption broke — and destroying the file that
+        // is already there is the exact failure mode that makes the convert path lose episodes.
+        // Step aside to a free slot instead, so no payload file can ever be lost.
         if (File.Exists(target))
         {
-            File.Delete(target);
+            target = NextFreeTarget(target);
         }
 
         try
@@ -446,6 +503,27 @@ public sealed class TorrentDownloadHandler : IDownloadHandler, IDisposable
         {
             File.Copy(source, target, overwrite: true);
             File.Delete(source);
+        }
+    }
+
+    /// <summary>
+    /// Finds a free " (1)", " (2)", ... slot next to an occupied target, re-checking each candidate.
+    /// Used only as a last-resort guard: the builder normally guarantees unique destinations.
+    /// </summary>
+    private static string NextFreeTarget(string target)
+    {
+        var dir = Path.GetDirectoryName(target)!;
+        var stem = Path.GetFileNameWithoutExtension(target);
+        var ext = Path.GetExtension(target);
+        for (var i = 1; ; i++)
+        {
+            var candidate = Path.Combine(
+                dir,
+                string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0} ({1}){2}", stem, i, ext));
+            if (!File.Exists(candidate))
+            {
+                return candidate;
+            }
         }
     }
 

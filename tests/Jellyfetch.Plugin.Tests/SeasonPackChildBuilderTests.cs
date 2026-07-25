@@ -234,6 +234,202 @@ public class SeasonPackChildBuilderTests
         }
     }
 
+    // ==== ORDINAL packs: the declaration selects the KIND, the ordinal supplies the NUMBER ====
+
+    private static ParsedRelease OrdinalPack(string title) => new()
+    {
+        // What ReleaseNameParser actually returns for a bare container name like "Wayside":
+        // Unknown kind, low confidence, no season, no episodes.
+        Kind = ReleaseKind.Unknown,
+        Title = title,
+        Season = null,
+        Year = null,
+        Episodes = System.Array.Empty<int>(),
+        Confidence = 0.25,
+        Source = title,
+    };
+
+    private static readonly string[] WaysideFiles =
+    {
+        "/staging/Wayside/001 - Wayside Christmas.mp4",
+        "/staging/Wayside/002 - Bad News Bus.mp4",
+        "/staging/Wayside/003 - Sideways Stories.mp4",
+    };
+
+    [Fact]
+    public void Declared_series_turns_ordinals_into_a_real_season_tree()
+    {
+        // THE USER'S BUG. Before: flat "Wayside/001 - ....mp4", null season/episode, filed as
+        // standalone movies. Recognising the pack alone was NOT enough (that still produced the flat
+        // passthrough) — the ordinal has to become the episode number for BOTH the layout and the
+        // metadata. This asserts both axes at once.
+        var episodes = SeasonPackChildBuilder.Build(
+            OrdinalPack("Wayside"), WaysideFiles, SeriesIntent.Declared);
+
+        Assert.Equal(3, episodes.Count);
+
+        Assert.Equal(Rel("Wayside", "Season 01", "Wayside - S01E01.mp4"), episodes[0].RelativePath);
+        Assert.Equal(Rel("Wayside", "Season 01", "Wayside - S01E02.mp4"), episodes[1].RelativePath);
+        Assert.Equal(Rel("Wayside", "Season 01", "Wayside - S01E03.mp4"), episodes[2].RelativePath);
+
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.Equal(MediaCategory.Series, episodes[i].Metadata.Category);
+            Assert.Equal("Wayside", episodes[i].Metadata.SeriesName);
+            Assert.Equal(1, episodes[i].Metadata.SeasonNumber);   // was NULL before the fix
+            Assert.Equal(i + 1, episodes[i].Metadata.EpisodeNumber); // was NULL before the fix
+        }
+    }
+
+    [Fact]
+    public void Undeclared_ordinals_are_ignored_the_gate_holds()
+    {
+        // THE GATE, from the other side. With no declaration the ordinals must NOT become episode
+        // numbers — otherwise a numbered movie box set ("001 - Movie A", "002 - Movie B") would be
+        // silently mis-filed as a series, trading one bug for another.
+        var episodes = SeasonPackChildBuilder.Build(
+            OrdinalPack("Wayside"), WaysideFiles); // default = Undeclared
+
+        Assert.All(episodes, e => Assert.Null(e.Metadata.EpisodeNumber));
+        Assert.All(episodes, e => Assert.DoesNotContain("Season 01", e.RelativePath));
+        // Files are preserved under the series folder with their original names — never renumbered.
+        Assert.Equal(Rel("Wayside", "001 - Wayside Christmas.mp4"), episodes[0].RelativePath);
+    }
+
+    [Fact]
+    public void Ordinal_numbering_is_not_positional_and_output_is_sorted_by_episode()
+    {
+        // Numbers come from the PARSED ORDINAL, never a loop index (index-based numbering is the bug
+        // that makes the convert path restart at E01 and overwrite the previous episode). Input is
+        // deliberately out of order and has a gap (no 002): each file must keep its OWN number, and
+        // the OUTPUT must come back sorted by episode regardless of the order it arrived in.
+        var files = new[]
+        {
+            "/staging/Wayside/003 - Third.mp4",
+            "/staging/Wayside/001 - First.mp4",
+            "/staging/Wayside/010 - Tenth.mp4",
+        };
+
+        var episodes = SeasonPackChildBuilder.Build(OrdinalPack("Wayside"), files, SeriesIntent.Declared);
+
+        // Each source file kept its own parsed number (no positional renumbering)...
+        Assert.Equal(1, episodes.Single(e => e.SourceFile.Contains("First")).Metadata.EpisodeNumber);
+        Assert.Equal(3, episodes.Single(e => e.SourceFile.Contains("Third")).Metadata.EpisodeNumber);
+        Assert.Equal(10, episodes.Single(e => e.SourceFile.Contains("Tenth")).Metadata.EpisodeNumber);
+
+        // ...and the output is in episode order, not manifest order.
+        Assert.Equal(new int?[] { 1, 3, 10 }, episodes.Select(e => e.Metadata.EpisodeNumber).ToArray());
+        Assert.Equal(Rel("Wayside", "Season 01", "Wayside - S01E10.mp4"), episodes[2].RelativePath);
+    }
+
+    [Fact]
+    public void Output_order_is_independent_of_input_order()
+    {
+        // Regression guard for the bug a REAL .torrent exposed: manager.Files arrives in the torrent
+        // manifest's order, so identical payloads must not produce different layouts or child orders.
+        var forward = new[]
+        {
+            "/staging/Wayside/001 - A.mp4",
+            "/staging/Wayside/002 - B.mp4",
+            "/staging/Wayside/003 - C.mp4",
+        };
+        var shuffled = new[] { forward[2], forward[0], forward[1] };
+
+        var a = SeasonPackChildBuilder.Build(OrdinalPack("Wayside"), forward, SeriesIntent.Declared);
+        var b = SeasonPackChildBuilder.Build(OrdinalPack("Wayside"), shuffled, SeriesIntent.Declared);
+
+        Assert.Equal(
+            a.Select(e => e.RelativePath).ToArray(),
+            b.Select(e => e.RelativePath).ToArray());
+        Assert.Equal(
+            a.Select(e => e.SourceFile).ToArray(),
+            b.Select(e => e.SourceFile).ToArray());
+    }
+
+    [Fact]
+    public void Genuine_episode_markers_still_win_over_ordinals()
+    {
+        // A file carrying a real SxxEyy must use it even when a leading ordinal is also present.
+        var files = new[] { "/staging/X/005 - Show.Name.S02E07.mkv" };
+        var episodes = SeasonPackChildBuilder.Build(OrdinalPack("Show Name"), files, SeriesIntent.Declared);
+
+        Assert.Equal(2, episodes[0].Metadata.SeasonNumber);
+        Assert.Equal(7, episodes[0].Metadata.EpisodeNumber);
+    }
+
+    [Fact]
+    public void Files_without_any_ordinal_keep_original_names_even_when_declared()
+    {
+        // Ambiguity policy: we refuse to invent a number. Visibly un-renamed beats silently
+        // misnumbered — and it never collides with a real episode.
+        var files = new[]
+        {
+            "/staging/Wayside/001 - First.mp4",
+            "/staging/Wayside/behind-the-scenes.mp4",
+        };
+
+        var episodes = SeasonPackChildBuilder.Build(OrdinalPack("Wayside"), files, SeriesIntent.Declared);
+
+        Assert.Equal(Rel("Wayside", "Season 01", "Wayside - S01E01.mp4"), episodes[0].RelativePath);
+        Assert.Equal(Rel("Wayside", "behind-the-scenes.mp4"), episodes[1].RelativePath);
+        Assert.Null(episodes[1].Metadata.EpisodeNumber);
+    }
+
+    // ---- Collision safety: no two files may ever claim one destination ------
+
+    [Fact]
+    public void Duplicate_episode_numbers_never_collide_no_file_is_lost()
+    {
+        // Two files resolving to the same episode number (a PROPER/REPACK pair, or duplicate
+        // ordinals across payload subfolders) must NOT share a destination — that is exactly the
+        // shape of the destructive overwrite bug on the convert path.
+        var files = new[]
+        {
+            "/staging/Wayside/001 - First.mp4",
+            "/staging/Wayside/extras/001 - First Alt.mp4",
+        };
+
+        var episodes = SeasonPackChildBuilder.Build(OrdinalPack("Wayside"), files, SeriesIntent.Declared);
+
+        Assert.Equal(2, episodes.Count);
+        Assert.NotEqual(episodes[0].RelativePath, episodes[1].RelativePath);
+        Assert.Equal(files.Length, episodes.Select(e => e.RelativePath).Distinct().Count());
+    }
+
+    [Fact]
+    public void Scene_duplicates_proper_repack_also_never_collide()
+    {
+        // Pre-existing latent hazard, independent of ordinals: these two both render to
+        // "Show Name - S01E01.mkv".
+        var files = new[]
+        {
+            "/staging/X/Show.Name.S01E01.1080p.WEB.mkv",
+            "/staging/X/Show.Name.S01E01.PROPER.1080p.WEB.mkv",
+        };
+
+        var episodes = SeasonPackChildBuilder.Build(Pack("Show Name", 1), files);
+
+        Assert.NotEqual(episodes[0].RelativePath, episodes[1].RelativePath);
+        Assert.Equal(2, episodes.Select(e => e.RelativePath).Distinct().Count());
+    }
+
+    [Fact]
+    public void All_ordinal_children_stay_root_relative_and_share_one_root()
+    {
+        // I-125 invariant must survive the ordinal path too.
+        var children = SeasonPackChildBuilder.ToChildren(
+            SeasonPackChildBuilder.Build(OrdinalPack("Wayside"), WaysideFiles, SeriesIntent.Declared));
+
+        const string root = "/media/tv";
+        var seriesFolder = Path.GetFullPath(Path.Combine(root, "Wayside"));
+        foreach (var c in children)
+        {
+            Assert.False(Path.IsPathRooted(c.RelativePath), $"rooted: '{c.RelativePath}'");
+            var full = Path.GetFullPath(Path.Combine(root, c.RelativePath));
+            Assert.StartsWith(seriesFolder, full, System.StringComparison.Ordinal);
+        }
+    }
+
     [Fact]
     public void Whole_pack_lands_under_one_resolved_root()
     {

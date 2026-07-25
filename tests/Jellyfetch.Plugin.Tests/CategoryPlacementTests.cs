@@ -85,7 +85,7 @@ public sealed class CategoryPlacementTests : IDisposable
             PreLaidOut = true,
         };
 
-        var placement = await _placer.PlaceAsync(result, staging, null, CancellationToken.None);
+        var placement = await _placer.PlaceAsync(result, staging, null, null, CancellationToken.None);
         return placement.FinalPaths;
     }
 
@@ -176,10 +176,79 @@ public sealed class CategoryPlacementTests : IDisposable
         await File.WriteAllTextAsync(videoPath, "fake video bytes");
 
         var result = new DownloadResult { Files = new[] { videoPath }, Metadata = meta, PreLaidOut = true };
-        var placement = await _placer.PlaceAsync(result, staging, "lib-tv", CancellationToken.None);
+        var placement = await _placer.PlaceAsync(result, staging, "lib-tv", null, CancellationToken.None);
         var video = placement.FinalPaths.Single(p => p.EndsWith(".mp4", StringComparison.Ordinal));
 
         Assert.StartsWith(_seriesRoot + Path.DirectorySeparatorChar, video);
         Assert.Equal(_seriesRoot, placement.LibraryRootUsed);
+    }
+
+    // ── The declared-category seam at the placement boundary ──
+
+    [Fact]
+    public async Task A_declared_Series_outranks_a_recomputed_Movie_for_the_library_root()
+    {
+        // The declared-category seam: the backend recomputed "Movie" during ExecuteAsync, but the user
+        // declared Series at submission. The declaration decides the ROOT — before this seam existed the
+        // recomputed metadata was the only input here, so a declared series landed in the movies root.
+        var staging = Path.Combine(_root, "staging-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(staging);
+        var meta = new MediaMetadata { Category = MediaCategory.Movie, Title = "Declared Series", Year = 2024 };
+        var videoPath = Path.Combine(staging, "Declared Series (2024)", "Declared Series (2024).mp4");
+        Directory.CreateDirectory(Path.GetDirectoryName(videoPath)!);
+        await File.WriteAllTextAsync(videoPath, "fake video bytes");
+
+        var result = new DownloadResult { Files = new[] { videoPath }, Metadata = meta, PreLaidOut = true };
+        var placement = await _placer.PlaceAsync(result, staging, null, MediaCategory.Series, CancellationToken.None);
+
+        Assert.Equal(_seriesRoot, placement.LibraryRootUsed);
+        Assert.StartsWith(_seriesRoot + Path.DirectorySeparatorChar, placement.FinalPaths.Single());
+    }
+
+    [Fact]
+    public async Task A_declared_Series_also_drives_the_fallback_LAYOUT_not_just_the_root()
+    {
+        // Non-pre-laid-out input (bare file + metadata): the declaration must pick the SERIES layout,
+        // not merely the series root — a root-only lever cannot fix a layout problem.
+        var staging = Path.Combine(_root, "staging-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(staging);
+        var videoPath = Path.Combine(staging, "raw.mp4");
+        await File.WriteAllTextAsync(videoPath, "fake video bytes");
+
+        var meta = new MediaMetadata
+        {
+            Category = MediaCategory.Movie,      // the backend's guess
+            Title = "Pilot",
+            SeriesName = "Ordinal Show",
+            SeasonNumber = 1,
+            EpisodeNumber = 3,
+        };
+
+        var result = new DownloadResult { Files = new[] { videoPath }, Metadata = meta, PreLaidOut = false };
+        var placement = await _placer.PlaceAsync(result, staging, null, MediaCategory.Series, CancellationToken.None);
+
+        var placed = placement.FinalPaths.Single();
+        Assert.Equal(
+            Path.Combine(_seriesRoot, "Ordinal Show", "Season 01", "Ordinal Show - S01E03 - Pilot.mp4"),
+            placed);
+        Assert.True(File.Exists(placed));
+    }
+
+    [Fact]
+    public async Task An_Auto_declaration_is_treated_as_NO_declaration()
+    {
+        // Auto is the internal "not classified" placeholder; forwarding it must not defeat detection.
+        var staging = Path.Combine(_root, "staging-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(staging);
+        var videoPath = Path.Combine(staging, "Detected (2020)", "Detected (2020).mp4");
+        Directory.CreateDirectory(Path.GetDirectoryName(videoPath)!);
+        await File.WriteAllTextAsync(videoPath, "fake video bytes");
+
+        var meta = new MediaMetadata { Category = MediaCategory.Movie, Title = "Detected", Year = 2020 };
+        var result = new DownloadResult { Files = new[] { videoPath }, Metadata = meta, PreLaidOut = true };
+
+        var placement = await _placer.PlaceAsync(result, staging, null, MediaCategory.Auto, CancellationToken.None);
+
+        Assert.Equal(_moviesRoot, placement.LibraryRootUsed);
     }
 }

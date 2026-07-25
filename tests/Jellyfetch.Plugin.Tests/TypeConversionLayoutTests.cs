@@ -249,27 +249,63 @@ public sealed class TypeConversionLayoutTests : IDisposable
         var newItemDir = Path.Combine(targetRoot, "Old Film (2010)");
         Directory.CreateDirectory(newItemDir);
 
-        var removed = TypeConversionLayout.TryRemoveEmptyGhostFolder(container, targetRoot, newItemDir);
+        var outcome = TypeConversionLayout.RemoveEmptyMediaGhostFolder(container, targetRoot, newItemDir, sourceRoot);
 
-        Assert.True(removed);
+        Assert.Equal(TypeConversionLayout.GhostCleanupOutcome.Removed, outcome);
         Assert.False(Directory.Exists(container));
     }
 
     [Fact]
-    public void Source_folder_that_still_has_files_is_NOT_removed()
+    public void Source_folder_that_still_holds_MEDIA_is_NOT_removed()
     {
-        // A leftover .nfo / poster means the user still has content there — never delete it.
+        // A remaining VIDEO file means real content is still there (a sibling episode) — hard block.
         var sourceRoot = Path.Combine(_work, "movies-a");
-        var container = Path.Combine(sourceRoot, "Old Film (2010)");
+        var container = Path.Combine(sourceRoot, "Old Show");
         Directory.CreateDirectory(container);
-        File.WriteAllText(Path.Combine(container, "poster.jpg"), "not empty");
+        File.WriteAllText(Path.Combine(container, "sibling episode.mkv"), "still real content");
         var targetRoot = Path.Combine(_work, "movies-b");
         var newItemDir = Path.Combine(targetRoot, "Old Film (2010)");
 
-        var removed = TypeConversionLayout.TryRemoveEmptyGhostFolder(container, targetRoot, newItemDir);
+        var outcome = TypeConversionLayout.RemoveEmptyMediaGhostFolder(container, targetRoot, newItemDir, sourceRoot);
 
-        Assert.False(removed);
+        Assert.Equal(TypeConversionLayout.GhostCleanupOutcome.KeptHasMedia, outcome);
         Assert.True(Directory.Exists(container));
+        Assert.True(File.Exists(Path.Combine(container, "sibling episode.mkv")));
+    }
+
+    [Fact]
+    public void Source_folder_with_only_non_media_residue_IS_removed()
+    {
+        // WI-004 semantics: "empty" is decided by remaining MEDIA, not by zero entries. A leftover
+        // poster/nfo and an emptied "Season 01/" must not keep a ghost Series alive forever.
+        var sourceRoot = Path.Combine(_work, "movies-a2");
+        var container = Path.Combine(sourceRoot, "Old Film (2010)");
+        Directory.CreateDirectory(Path.Combine(container, "Season 01"));
+        File.WriteAllText(Path.Combine(container, "poster.jpg"), "residue");
+        File.WriteAllText(Path.Combine(container, "tvshow.nfo"), "residue");
+        var targetRoot = Path.Combine(_work, "movies-b");
+        var newItemDir = Path.Combine(targetRoot, "Old Film (2010)");
+
+        var outcome = TypeConversionLayout.RemoveEmptyMediaGhostFolder(container, targetRoot, newItemDir, sourceRoot);
+
+        Assert.Equal(TypeConversionLayout.GhostCleanupOutcome.Removed, outcome);
+        Assert.False(Directory.Exists(container));
+        Assert.True(Directory.Exists(sourceRoot), "the source library ROOT must survive cleanup");
+    }
+
+    [Fact]
+    public void Source_library_ROOT_itself_is_never_removed()
+    {
+        // Hard guard: if the container IS the library root (loose file directly in the root), refuse.
+        var sourceRoot = Path.Combine(_work, "movies-root-guard");
+        Directory.CreateDirectory(sourceRoot);
+        var targetRoot = Path.Combine(_work, "movies-b");
+        var newItemDir = Path.Combine(targetRoot, "Whatever");
+
+        var outcome = TypeConversionLayout.RemoveEmptyMediaGhostFolder(sourceRoot, targetRoot, newItemDir, sourceRoot);
+
+        Assert.Equal(TypeConversionLayout.GhostCleanupOutcome.NothingToDo, outcome);
+        Assert.True(Directory.Exists(sourceRoot));
     }
 
     [Fact]
@@ -282,21 +318,29 @@ public sealed class TypeConversionLayoutTests : IDisposable
         Directory.CreateDirectory(newItemDir);
 
         // container == destination item dir
-        Assert.False(TypeConversionLayout.TryRemoveEmptyGhostFolder(newItemDir, targetRoot, newItemDir));
+        Assert.Equal(
+            TypeConversionLayout.GhostCleanupOutcome.NothingToDo,
+            TypeConversionLayout.RemoveEmptyMediaGhostFolder(newItemDir, targetRoot, newItemDir, null));
         Assert.True(Directory.Exists(newItemDir));
 
         // container under the destination ROOT
         var underRoot = Path.Combine(targetRoot, "Something Else");
         Directory.CreateDirectory(underRoot);
-        Assert.False(TypeConversionLayout.TryRemoveEmptyGhostFolder(underRoot, targetRoot, newItemDir));
+        Assert.Equal(
+            TypeConversionLayout.GhostCleanupOutcome.NothingToDo,
+            TypeConversionLayout.RemoveEmptyMediaGhostFolder(underRoot, targetRoot, newItemDir, null));
         Assert.True(Directory.Exists(underRoot));
     }
 
     [Fact]
     public void Null_or_missing_container_is_a_safe_no_op()
     {
-        Assert.False(TypeConversionLayout.TryRemoveEmptyGhostFolder(null, _targetRoot, _targetRoot));
-        Assert.False(TypeConversionLayout.TryRemoveEmptyGhostFolder(
-            Path.Combine(_work, "does-not-exist"), _targetRoot, _targetRoot));
+        Assert.Equal(
+            TypeConversionLayout.GhostCleanupOutcome.NothingToDo,
+            TypeConversionLayout.RemoveEmptyMediaGhostFolder(null, _targetRoot, _targetRoot, null));
+        Assert.Equal(
+            TypeConversionLayout.GhostCleanupOutcome.NothingToDo,
+            TypeConversionLayout.RemoveEmptyMediaGhostFolder(
+                Path.Combine(_work, "does-not-exist"), _targetRoot, _targetRoot, null));
     }
 }

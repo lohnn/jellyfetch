@@ -49,6 +49,31 @@ public readonly record struct ParsedRelease
     /// </summary>
     public IReadOnlyList<int> Episodes { get; init; }
 
+    /// <summary>
+    /// Gets a bare sequence number found in the name (e.g. <c>001</c> in <c>"001 - Foo.mp4"</c>,
+    /// <c>3</c> in <c>"Episode 3 - Foo"</c>), or null when none was found.
+    ///
+    /// <para><b>An ordinal is deliberately NOT an episode claim.</b> Ordinal-only naming is
+    /// irreducibly ambiguous between "episode N of a series" and "item N of a numbered collection"
+    /// (numbered movie box sets, <c>"007 - ..."</c>). No filename evidence can resolve that, so
+    /// setting this field NEVER changes <see cref="Kind"/> (it stays
+    /// <see cref="ReleaseKind.Unknown"/>) and NEVER raises <see cref="Confidence"/>. It therefore
+    /// cannot promote content to Series on its own — the low confidence keeps it below every trust
+    /// gate.</para>
+    ///
+    /// <para>It becomes an episode number ONLY when a caller supplies
+    /// <see cref="SeriesIntent.Declared"/> — i.e. the user (or the target library's collection type)
+    /// declared this content is a series. <b>The declaration selects the KIND; the ordinal only
+    /// supplies the NUMBER.</b> That gating is structural: this value is inert unless a declaration
+    /// is passed in, so it cannot be "tidied up" into an implicit promotion. Consumed by
+    /// <see cref="SeasonPackChildBuilder.Build"/>.</para>
+    ///
+    /// <para>Trustworthy for ORDER, untrustworthy for KIND: a torrent's file list is fixed by its
+    /// infohash and identical for every peer, so the sequence the uploader published is stable —
+    /// unlike a YouTube playlist position, which is user-reorderable metadata about the content.</para>
+    /// </summary>
+    public int? Ordinal { get; init; }
+
     /// <summary>Gets a 0..1 confidence score. Below ~0.5 should be treated as unsorted.</summary>
     public double Confidence { get; init; }
 
@@ -94,6 +119,30 @@ public static class ReleaseNameParser
     // A 4-digit year 1900..2099, as a delimited token.
     private static readonly Regex Year = new(
         @"(?<![\d])(?<y>(?:19|20)\d{2})(?![\d])", RegexOptions.Compiled);
+
+    // ---- ORDINAL recognition (see ParsedRelease.Ordinal) --------------------
+    // These run ONLY in the final Unknown fallback, after every episodic and movie rule has already
+    // failed. That placement is deliberate and is what makes the change regression-free: a name that
+    // classifies today (scene episode, season pack, movie-with-year) never reaches this code, so no
+    // existing classification can be altered by an ordinal.
+
+    // An explicit episode-ish word plus a number: "Episode 3", "Ep. 3", "Part 3", "Pt 3".
+    // Preferred over a bare number because the word is stronger evidence of ordering intent.
+    private static readonly Regex EpisodeWordOrdinal = new(
+        @"\b(?:episodes?|ep|parts?|pt)[._ \-]*(?<n>\d{1,3})(?![\dp])",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // A bare, delimited 1..3 digit token: "001 - Foo", "01 Foo", "1 - Foo", "Wayside 001".
+    // Bounded to 3 digits so a 4-digit year ("2001 - A Space Odyssey", "Blade Runner 2049") can
+    // never be read as an ordinal, and the (?![\dp]) guard keeps resolutions ("720p") out.
+    private static readonly Regex BareOrdinal = new(
+        @"(?<![\w\d])(?<n>\d{1,3})(?![\dp])(?=[._ \-]|$)",
+        RegexOptions.Compiled);
+
+    // A leading ordinal we can also strip off the display title ("001 - Foo" => "Foo").
+    private static readonly Regex LeadingOrdinalPrefix = new(
+        @"^\s*\d{1,3}(?![\dp])\s*[-._ ]+\s*",
+        RegexOptions.Compiled);
 
     // Tokens that mark the end of a title and the start of quality/tags. Everything from the
     // first of these onward is stripped when deriving a clean title.
@@ -194,9 +243,28 @@ public static class ReleaseNameParser
             };
         }
 
-        // 5) Nothing recognizable. Return a cleaned title with low confidence so the
-        //    caller can still show *something* but routes to unsorted.
-        var fallbackTitle = CleanTitle(name, FirstTagIndex(name));
+        // 5) Nothing recognizable. Return a cleaned title with low confidence so the caller can still
+        //    show *something* but routes to unsorted.
+        //
+        //    Before giving up, look for a bare ORDINAL ("001 - Foo", "Episode 3", "Wayside 004").
+        //    This is the CC / archive.org naming convention that carries no scene markers. Note what
+        //    does NOT change here: Kind stays Unknown and Confidence stays 0.25 (below the 0.5 trust
+        //    gate every caller applies), so an ordinal alone can never make this look like a series.
+        //    Only a caller passing SeriesIntent.Declared may turn it into an episode number.
+        var tagCut = FirstTagIndex(name);
+        var fallbackTitle = CleanTitle(name, tagCut);
+        var ordinal = ExtractOrdinal(name, tagCut);
+
+        if (ordinal.HasValue)
+        {
+            // "001 - Wayside Christmas" reads better as the episode title "Wayside Christmas".
+            var stripped = LeadingOrdinalPrefix.Replace(fallbackTitle, string.Empty).Trim();
+            if (!string.IsNullOrWhiteSpace(stripped))
+            {
+                fallbackTitle = stripped;
+            }
+        }
+
         return new ParsedRelease
         {
             Kind = ReleaseKind.Unknown,
@@ -204,9 +272,41 @@ public static class ReleaseNameParser
             Year = null,
             Season = null,
             Episodes = Array.Empty<int>(),
+            Ordinal = ordinal,
             Confidence = string.IsNullOrEmpty(fallbackTitle) ? 0.0 : 0.25,
             Source = rawName,
         };
+    }
+
+    /// <summary>
+    /// Finds a bare sequence number in the portion of the name before the quality/tag block, so
+    /// resolution and codec tokens ("1080p", "x264", "DD5.1") can't be mistaken for an ordinal.
+    /// Prefers an explicit episode-ish word over a bare number. Returns null when nothing plausible
+    /// is present, or when the number is out of the sane 1..999 ordinal range (so "000" is rejected).
+    /// </summary>
+    /// <param name="name">The extension-stripped release name.</param>
+    /// <param name="tagIndex">Index of the first quality/tag token (search stops before it).</param>
+    /// <returns>The ordinal, or null.</returns>
+    private static int? ExtractOrdinal(string name, int tagIndex)
+    {
+        var limit = tagIndex <= 0 || tagIndex > name.Length ? name.Length : tagIndex;
+        var head = name[..limit];
+
+        var m = EpisodeWordOrdinal.Match(head);
+        if (!m.Success)
+        {
+            m = BareOrdinal.Match(head);
+        }
+
+        if (m.Success
+            && int.TryParse(m.Groups["n"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n)
+            && n >= 1
+            && n <= 999)
+        {
+            return n;
+        }
+
+        return null;
     }
 
     private static ParsedRelease BuildEpisode(string name, Match m, bool delimiterIsX)

@@ -57,12 +57,23 @@ public class JobDto
     public IReadOnlyList<string> FinalPaths { get; set; } = Array.Empty<string>();
 
     /// <summary>
-    /// Gets or sets the resolved media category as a stable string: "Movie", "Series", or "Other".
-    /// Null when unknown/unclassified (old jobs, torrents, still-in-flight, or the internal "Auto"
-    /// placeholder). Additive and optional — clients must tolerate null/absent and may fall back to
-    /// inferring from SeriesName/EpisodeNumber. See docs/api.md.
+    /// Gets or sets the resolved (EFFECTIVE) media category as a stable string: "Movie", "Series", or
+    /// "Other" — what the item was actually placed as. Null when unknown/unclassified (old jobs,
+    /// torrents, still-in-flight, or the internal "Auto" placeholder). Additive and optional — clients
+    /// must tolerate null/absent and may fall back to inferring from SeriesName/EpisodeNumber. See
+    /// docs/api.md.
     /// </summary>
     public string? Category { get; set; }
+
+    /// <summary>
+    /// Gets or sets the user's ORIGINAL category declaration as a stable string: "Movie", "Series", or
+    /// "Other". Null when the user submitted with Auto (no declaration) — the common case. Lets a client
+    /// distinguish "the user explicitly declared this category" from "the backend guessed it": when
+    /// <see cref="DeclaredCategory"/> equals <see cref="Category"/> the declaration was honored; when it
+    /// is null but <see cref="Category"/> is set, the category was auto-detected. Additive and optional —
+    /// tolerate null/absent. See docs/api.md.
+    /// </summary>
+    public string? DeclaredCategory { get; set; }
 
     /// <summary>Gets or sets the series name, for episode jobs. Null when not a known episode.</summary>
     public string? SeriesName { get; set; }
@@ -117,6 +128,7 @@ public class JobDto
         ErrorMessage = job.ErrorMessage,
         FinalPaths = job.FinalPaths,
         Category = job.Category?.ToString(),
+        DeclaredCategory = job.DeclaredCategory?.ToString(),
         SeriesName = job.SeriesName,
         SeasonNumber = job.SeasonNumber,
         EpisodeNumber = job.EpisodeNumber,

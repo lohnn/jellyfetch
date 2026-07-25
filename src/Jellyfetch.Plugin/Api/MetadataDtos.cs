@@ -226,4 +226,13 @@ public class ConvertTypeResultDto
     /// that locates the new item after the rescan.
     /// </summary>
     public string? Title { get; set; }
+
+    /// <summary>
+    /// Gets or sets a NON-FATAL warning about post-move source cleanup (WI-004). The convert itself
+    /// still succeeded (files moved, item re-ingested, rescan triggered); this only signals that the
+    /// emptied SOURCE folder could not be removed — e.g. the Jellyfin service user lacks write
+    /// permission on it — so a ghost empty item may linger until the user removes it or a full scan
+    /// runs. Null when source cleanup was clean. Clients should surface it as a warning, not an error.
+    /// </summary>
+    public string? Warning { get; set; }
 }

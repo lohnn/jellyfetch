@@ -143,6 +143,9 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
             SourceUrl = request.SourceUrl,
             Request = request,
             LibraryId = string.IsNullOrWhiteSpace(request.LibraryId) ? null : request.LibraryId,
+            // Capture the user's original declaration up front (normalized: Auto ⇒ null = "no
+            // declaration"), so it survives independently of the backend's later detected Category.
+            DeclaredCategory = NormalizeCategory(request.CategoryHint),
         };
 
         _jobs[job.Id] = job;
@@ -284,6 +287,18 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
     private static MediaCategory? NormalizeCategory(MediaCategory category) =>
         category == MediaCategory.Auto ? null : category;
 
+    /// <summary>
+    /// The EFFECTIVE category of a completed job: the user's declaration when there is one, else the
+    /// backend's detected value. Kept in one place because placement (<see cref="IMediaPlacer"/>) resolves
+    /// it with the same precedence — if these two ever disagree, the API reports a category the files were
+    /// not actually filed under.
+    /// </summary>
+    /// <param name="declared">The user's declaration (already normalized: null ⇒ none).</param>
+    /// <param name="detected">The category the backend recomputed during execution.</param>
+    /// <returns>The effective category, or null when neither says anything.</returns>
+    private static MediaCategory? EffectiveCategory(MediaCategory? declared, MediaCategory detected) =>
+        NormalizeCategory(declared ?? MediaCategory.Auto) ?? NormalizeCategory(detected);
+
     private bool SafeCanHandle(IDownloadHandler handler, DownloadRequest request)
     {
         try
@@ -404,6 +419,22 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
                     throw new InvalidOperationException("The backend resolved this input to zero downloadable items.");
                 }
 
+                // CONTRACT ENFORCEMENT (the declared-category seam): stamp the user's declaration onto
+                // every resolved item, so a handler cannot silently drop it. DownloadItem.Category used to
+                // be write-only — each backend copied CategoryHint into it and nothing ever read it, so a
+                // submitted {"Category":"Series"} was inert. It is now the item-level DECLARATION that
+                // handlers MUST read in ExecuteAsync (e.g. to accept ordinal-only names as episodes), and
+                // the core — not the backend's goodwill — is what puts it there. A declaration also
+                // overrides any classification the handler made during resolve: the user outranks the
+                // guess. Auto ⇒ leave whatever the handler classified.
+                if (request.CategoryHint != MediaCategory.Auto)
+                {
+                    foreach (var item in resolved.Items)
+                    {
+                        item.Category = request.CategoryHint;
+                    }
+                }
+
                 if (resolved.Items.Count == 1)
                 {
                     job.Item = resolved.Items[0];
@@ -434,6 +465,8 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
                             // Children carry no Request, so the placement library must be inherited here
                             // for each child's own placement to target the chosen library.
                             LibraryId = job.LibraryId,
+                            // The user's declaration applies to the whole submission ⇒ inherited too.
+                            DeclaredCategory = job.DeclaredCategory,
                         };
                         _jobs[child.Id] = child;
                     }
@@ -472,7 +505,11 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
                     job.Title = result.Metadata.Title;
                 }
 
-                var placement = await _placer.PlaceAsync(result, staging, job.LibraryId, ct).ConfigureAwait(false);
+                // The user's DECLARED category travels to placement, where it outranks the backend's
+                // recomputed result.Metadata.Category for library-root selection and fallback layout.
+                var placement = await _placer
+                    .PlaceAsync(result, staging, job.LibraryId, job.DeclaredCategory, ct)
+                    .ConfigureAwait(false);
                 job.FinalPaths = placement.FinalPaths.ToList();
 
                 foreach (var path in placement.FinalPaths)
@@ -501,7 +538,13 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
                     // probe (I-098). SVT quirk: SeasonNumber carries the YEAR — intentional, do not
                     // "correct". Treat literal "NA" as null.
                     var meta = result.Metadata;
-                    job.Category = NormalizeCategory(meta.Category);
+                    // job.Category is the EFFECTIVE category — what the item was actually placed as. It is
+                    // therefore "declaration, else detection", matching what the placer just did; it must
+                    // NOT be a bare overwrite with the inferred value, which is how a declared Series used
+                    // to be silently reported (and placed) as whatever the backend guessed. The user's
+                    // original declaration stays in job.DeclaredCategory, so a client can still tell
+                    // "declared and honored" (equal) from "auto-detected" (DeclaredCategory null).
+                    job.Category = EffectiveCategory(job.DeclaredCategory, meta.Category);
                     job.SeriesName = NullIfNa(meta.SeriesName);
                     job.SeasonNumber = meta.SeasonNumber;
                     job.EpisodeNumber = meta.EpisodeNumber;
@@ -610,7 +653,10 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
                 SourceUrl = parent.SourceUrl,
                 Percent = 100,
                 FinalPaths = new List<string> { finalPath },
-                Category = NormalizeCategory(meta.Category),
+                // Effective = declaration (which applies to every episode of the pack) else detected.
+                Category = EffectiveCategory(parent.DeclaredCategory, meta.Category),
+                // The parent-level user declaration applies to every episode of a season pack.
+                DeclaredCategory = parent.DeclaredCategory,
                 SeriesName = NullIfNa(meta.SeriesName),
                 SeasonNumber = meta.SeasonNumber,
                 EpisodeNumber = meta.EpisodeNumber,
