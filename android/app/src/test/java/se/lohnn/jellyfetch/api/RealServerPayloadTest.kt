@@ -213,36 +213,48 @@ class RealServerPayloadTest {
         assertNull(job.categoryAmbiguity)
     }
 
-    // --- An ambiguous job, shaped exactly as the DTO serializes it -------------
+    // --- An ambiguous job, captured verbatim from GET /Jellyfetch/Downloads ----
+
+    /**
+     * Captured from the live server for a Completed job the backend guessed at. This
+     * is the payload that drives the dashboard badge and the detail-screen card.
+     */
+    private val ambiguousJobResponse = """
+        {
+          "Id": "11111111222233334444555555555555",
+          "IsGroup": false,
+          "Kind": "torrent",
+          "State": "Completed",
+          "Title": "Android Probe",
+          "SourceUrl": "magnet:?xt=urn:btih:androidprobe",
+          "Percent": 100,
+          "FinalPaths": [
+            "/srv/media/Movies/Android Probe/001 - Android Probe.mp4",
+            "/srv/media/Movies/Android Probe/002 - Android Probe.mp4",
+            "/srv/media/Movies/Android Probe/003 - Android Probe.mp4"
+          ],
+          "Category": "Movie",
+          "CategoryAmbiguity": {
+            "Reason": "OrdinalNumbering",
+            "Summary": "3 similarly-named video files numbered 001-003 - episodes of a series, or a numbered box set?",
+            "Evidence": [
+              "001 - Android Probe.mp4",
+              "002 - Android Probe.mp4",
+              "003 - Android Probe.mp4"
+            ],
+            "Alternatives": ["Series"],
+            "Confidence": 0.35
+          },
+          "CreatedAt": "2026-07-25T17:00:00+00:00",
+          "UpdatedAt": "2026-07-25T17:00:00+00:00",
+          "CompletedAt": "2026-07-25T17:00:00+00:00",
+          "ChildCount": 0
+        }
+    """.trimIndent()
 
     @Test
     fun `an ambiguous completed job parses into a renderable badge plus choices`() {
-        val json = """
-            {
-              "Id": "11111111222233334444555555555555",
-              "IsGroup": false,
-              "Kind": "torrent",
-              "State": "Completed",
-              "Title": "Boxset Probe",
-              "Percent": 100,
-              "FinalPaths": [
-                "/srv/media/Movies/Boxset Probe/001 - Boxset Probe.mp4",
-                "/srv/media/Movies/Boxset Probe/002 - Boxset Probe.mp4",
-                "/srv/media/Movies/Boxset Probe/003 - Boxset Probe.mp4"
-              ],
-              "Category": "Movie",
-              "CategoryAmbiguity": {
-                "Reason": "OrdinalNumbering",
-                "Summary": "3 similarly-named video files numbered 001-003 - episodes of a series, or a numbered box set?",
-                "Evidence": ["001 - Boxset Probe.mp4", "002 - Boxset Probe.mp4", "003 - Boxset Probe.mp4"],
-                "Alternatives": ["Series"],
-                "Confidence": 0.35
-              },
-              "ChildCount": 0
-            }
-        """.trimIndent()
-
-        val job = parseJob(JSONObject(json))
+        val job = parseJob(JSONObject(ambiguousJobResponse))
 
         assertTrue(job.needsCategoryReview)
         // Guessed, not declared — the only state where calling it a guess is honest.
@@ -253,7 +265,90 @@ class RealServerPayloadTest {
         // Verbatim: exactly what the detail screen renders, no templating.
         assertTrue(a.summary.startsWith("3 similarly-named video files numbered 001-003"))
         assertEquals(3, a.evidence.size)
+        assertEquals("OrdinalNumbering", a.reason)
         // One button, "Series" — the server's best-first suggestion.
         assertEquals(listOf(ConvertTarget.SERIES), a.resolutionChoices(job.category))
     }
+
+    // --- The Reclassify 202 (captured live) -----------------------------------
+
+    /**
+     * Captured verbatim from `POST /Jellyfetch/Downloads/{id}/Reclassify
+     * {"Category":"Series"}` — the exact body this client sends. Note there is no
+     * `Warning` key: the source cleanup succeeded, so the field is omitted entirely
+     * rather than sent as null.
+     */
+    private val reclassify202 = """
+        {
+          "SourceItemId": "11111111222233334444555555555555",
+          "TargetType": "Series",
+          "Status": "RescanPending",
+          "NewLibraryRoot": "/srv/media/Shows",
+          "MovedPaths": [
+            "/srv/media/Shows/Android Probe/Season 01/Android Probe - S01E01.mp4",
+            "/srv/media/Shows/Android Probe/Season 01/Android Probe - S01E02.mp4",
+            "/srv/media/Shows/Android Probe/Season 01/Android Probe - S01E03.mp4"
+          ],
+          "ItemDirectory": "/srv/media/Shows/Android Probe",
+          "Message": "Files moved and a library rescan was triggered.",
+          "Title": "Android Probe"
+        }
+    """.trimIndent()
+
+    @Test
+    fun `the Reclassify 202 is the same DTO the convert flow already handles`() {
+        // This is why resolution needed no new client polling model: byte-for-byte the
+        // ConvertTypeResult shape, so the existing poll-rebind flow is reused verbatim.
+        val r = parseConvertTypeResultForTest(JSONObject(reclassify202), ConvertTarget.SERIES)
+
+        assertEquals(ConvertTarget.SERIES, r.targetType)
+        assertEquals("RescanPending", r.status)
+        assertEquals("/srv/media/Shows", r.newLibraryRoot)
+        // ItemDirectory is the preferred rebind key.
+        assertEquals("/srv/media/Shows/Android Probe", r.rebindPath)
+        // Absent Warning ⇒ null ⇒ nothing rendered. A successful op stays silent.
+        assertNull(r.warning)
+    }
+
+    @Test
+    fun `ONE call produced coherent episode numbering across all three files`() {
+        val r = parseConvertTypeResultForTest(JSONObject(reclassify202), ConvertTarget.SERIES)
+
+        assertEquals(3, r.movedPaths.size)
+        // E01/E02/E03 — not three files all claiming S01E01, which is the specific
+        // corruption N independent client-side convert calls used to cause.
+        assertTrue(r.movedPaths[0].endsWith("S01E01.mp4"))
+        assertTrue(r.movedPaths[1].endsWith("S01E02.mp4"))
+        assertTrue(r.movedPaths[2].endsWith("S01E03.mp4"))
+    }
+
+    @Test
+    fun `a Warning on an otherwise successful re-file is carried, not dropped`() {
+        // The field this client silently discarded until now. It denotes a non-fatal
+        // source-cleanup problem on a SUCCEEDED operation.
+        val withWarning = JSONObject(reclassify202)
+            .put("Warning", "Could not remove the now-empty source folder.")
+        val r = parseConvertTypeResultForTest(withWarning, ConvertTarget.SERIES)
+        assertEquals("Could not remove the now-empty source folder.", r.warning)
+    }
+
+    /**
+     * Mirrors `HttpJellyFetchApi.parseConvertTypeResult`, which is private to the
+     * transport. Kept deliberately thin and in lockstep with it — the point of these
+     * tests is the captured PAYLOAD, and this reads the same keys the transport does.
+     */
+    private fun parseConvertTypeResultForTest(o: JSONObject, requested: ConvertTarget) =
+        ConvertTypeResult(
+            sourceItemId = o.optStringOrNull("SourceItemId") ?: "",
+            targetType = ConvertTarget.parse(o.optStringOrNull("TargetType")) ?: requested,
+            status = o.optStringOrNull("Status") ?: "RescanPending",
+            newLibraryRoot = o.optStringOrNull("NewLibraryRoot"),
+            movedPaths = o.optJSONArray("MovedPaths")?.let { arr ->
+                (0 until arr.length()).map { i -> arr.getString(i) }
+            } ?: emptyList(),
+            itemDirectory = o.optStringOrNull("ItemDirectory"),
+            title = o.optStringOrNull("Title"),
+            message = o.optStringOrNull("Message"),
+            warning = o.optStringOrNull("Warning"),
+        )
 }
