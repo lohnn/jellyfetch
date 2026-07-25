@@ -116,8 +116,36 @@ mid-flight). Wire truth: `DownloadModels.cs` (`DownloadChild`, `DownloadResult.C
    series" and "item N of a box set", so the declaration selects the **kind** and the backend's parser
    supplies the **number** — a guess gated by a declaration is safe, the same guess ungated mis-files box
    sets. Wire truth: `Download/DownloadModels.cs`, `Download/IMediaPlacer.cs`, `Jobs/DownloadJobManager.cs`,
-   `tests/DeclaredCategorySeamTests.cs`. (Before this, `DownloadItem.Category` was **write-only** and a
-   submitted `{"Category":"Series"}` was inert.)
+    `tests/DeclaredCategorySeamTests.cs`. (Before this, `DownloadItem.Category` was **write-only** and a
+    submitted `{"Category":"Series"}` was inert.)
+4. **The classification-ambiguity contract** — how a LOW-CONFIDENCE automatic classification is
+   represented and resolved. `docs/api.md` ("Classification ambiguity") is the detail; the rules a
+   backend or client must not re-derive:
+   - **PLACE, never HOLD.** An ambiguous item is filed immediately on the guess and **marked**. There is
+     no held/limbo job state. Holding a completed multi-GB payload creates a state with no natural
+     expiry, and it is merely "require a declaration" deferred to the worst moment. This trade is only
+     correct *because* re-filing is now non-destructive (`SafeFileMove` + disk-seeded episode numbers) —
+     the conservatism that once justified refusing to guess died with the data-loss bug.
+   - **`DownloadResult.Ambiguity` → `job.CategoryAmbiguity` → `JobDto.CategoryAmbiguity`** (nullable
+     object: `Reason`/`Summary`/`Evidence[]`/`Alternatives[]`/`Confidence?`). Its **presence IS the
+     "ambiguous" boolean** — no companion flag, and deliberately **not derivable** from the category
+     fields: "no declaration + a category" is true of *every* automatic classification including the
+     confident ones, so deriving it would mark everything and the marker would become wallpaper.
+   - **Two invariants the CORE enforces** (so backends needn't): a non-null `DeclaredCategory` **drops**
+     any backend ambiguity (a declaration is never presented back as uncertain — so a backend may set
+     `Ambiguity` unconditionally on thin evidence); and for post-download fan-out the marker attaches to
+     the **group parent only**. `Summary` must be one renderable human sentence — a blank one is dropped,
+     `Evidence` is truncated to 8, `Auto` is stripped from `Alternatives`.
+   - **Resolution is JOB-scoped, not item-scoped**: `POST /Jellyfetch/Downloads/{id}/Reclassify`
+     (202, returns the *same* `ConvertTypeResultDto` as `ConvertType`, so clients reuse their by-PATH
+     poll-rebind unchanged) and `POST /Jellyfetch/Downloads/{id}/ConfirmCategory` (200, idempotent, moves
+     no files). One download can become N library items, so keying the correction on the **operation**
+     rather than the artifacts makes it ONE validated plan — episode numbering comes out E01/E02/E03 and
+     a rejection has moved nothing. `Reclassify` is also the post-download **manual override** and works
+     on any completed job, flagged or not. Wire truth: `Api/DownloadsController.cs`,
+     `Api/JobDto.cs` (`CategoryAmbiguityDto`), `Api/LibraryMetadataService.cs` (`ReclassifyJobAsync`),
+     `Jobs/DownloadJobManager.cs` (`NormalizeAmbiguity`/`ApplyReclassification`/`ConfirmCategory`),
+     `tests/ClassificationAmbiguityTests.cs`.
 
 ### Never overwrite: `Download/SafeFileMove.cs`
 
