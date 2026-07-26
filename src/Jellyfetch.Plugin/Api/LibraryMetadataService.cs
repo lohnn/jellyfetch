@@ -373,12 +373,21 @@ public sealed class LibraryMetadataService
     /// ordinal-only file names are irreducibly ambiguous, so the user's statement is the authority.
     /// Ignored for →Movie/Other conversions.
     /// </param>
+    /// <param name="libraryId">
+    /// Optional explicit destination library id; null ⇒ the target category picks the root. An explicit
+    /// id SUPERSEDES category-driven selection, the same precedence <see cref="ReclassifyJobAsync"/> and
+    /// download-time placement use. This parameter is what makes the occupied-slot refusal's third
+    /// escape ("retry with an explicit LibraryId") reachable on this path — see
+    /// <see cref="ConvertTypeRequest.LibraryId"/> for why no combination of existing calls substituted
+    /// for it.
+    /// </param>
     /// <returns>The conversion outcome.</returns>
     public Task<ConvertTypeResult> ConvertTypeAsync(
         Guid itemId,
         MediaCategory targetCategory,
         CancellationToken cancellationToken,
-        SeriesDeclaration? declaration = null)
+        SeriesDeclaration? declaration = null,
+        string? libraryId = null)
     {
         var item = _libraryManager.GetItemById(itemId);
         if (item is null)
@@ -402,9 +411,14 @@ public sealed class LibraryMetadataService
             return Task.FromResult(ConvertTypeResult.Rejected($"Item is already a {currentKind}."));
         }
 
-        // Resolve the destination root from the user's Jellyfin libraries by category (Series→tvshows,
-        // Movie/Other→movies), read live (W-065). Returns an error when no such library exists.
-        var (targetRoot, rootError) = _rootResolver.Resolve(null, targetCategory);
+        // Resolve the destination root from the user's Jellyfin libraries, read live (W-065). An
+        // explicit library id supersedes category-driven selection (Series→tvshows, Movie/Other→movies)
+        // — byte-for-byte the same precedence as ReclassifyJobAsync and download-time placement, so the
+        // two correction paths cannot drift apart in what they accept. Returns a specific error when the
+        // id matches no library, or when no library of the needed type exists.
+        var (targetRoot, rootError) = string.IsNullOrWhiteSpace(libraryId)
+            ? _rootResolver.Resolve(null, targetCategory)
+            : _rootResolver.ResolveById(libraryId!.Trim());
         if (rootError is not null)
         {
             return Task.FromResult(ConvertTypeResult.Rejected(rootError));

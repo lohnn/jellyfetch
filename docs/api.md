@@ -579,8 +579,8 @@ has its own endpoint.
 > any more): `Series` → the first `tvshows` library, `Movie` **and** `Other` → the first `movies`
 > library, in Jellyfin's own ordering. So "convert to Other" relocates the item using the titled
 > movie-shaped layout into the movies library, and what Jellyfin re-types it as depends on that
-> library's own type — JellyFetch only moves it there. (To place into a *specific* library, use
-> `ChangeLibrary` with an explicit `LibraryId` instead.)
+> library's own type — JellyFetch only moves it there. (To place into a *specific* library, send an
+> explicit `LibraryId` below; `ChangeLibrary` remains the way to move an item **without** retyping it.)
 
 Body:
 
@@ -597,6 +597,14 @@ Body:
 - `Episode` (optional, `>= 0`): the episode number for the first file (further files continue
   sequentially). Null ⇒ parsed from the file name, else the next free slot in the destination season
   folder. A negative `Season`/`Episode` is rejected `400`.
+- `LibraryId` (optional): an explicit destination **library** id (`ItemId` from
+  `GET /Jellyfetch/Libraries`). Null ⇒ `TargetType` picks the root (`Series` → the first `tvshows`
+  library, `Movie`/`Other` → the first `movies` library, in Jellyfin's own ordering). An explicit id
+  **supersedes** that — the same precedence as at download time and as `Reclassify`, so a correction can
+  never land somewhere a fresh submission could not. It is **not** validated against `TargetType`: you
+  naming a library is the authority, exactly as a declaration beats a guess everywhere else here. An id
+  matching no library is rejected `400` with a specific message. This is the field the occupied-slot
+  refusal means by *"retry with an explicit `LibraryId`"* — see below.
 
 Destination root & layout produced:
 
@@ -633,7 +641,64 @@ Destination root & layout produced:
 > - A genuine collision (a *different* file already claiming the computed **episode number**) **fails with
 >   `400` and moves nothing at all** — the whole move plan is validated before the first byte moves. Nothing is ever
 >   silently overwritten, and nothing is silently renamed to `… (1)` either (Jellyfin would ingest that as
->   a bogus alternate version).
+>   a bogus alternate version). See **[Occupied episode slots](#occupied-episode-slots)** for the exact
+>   message, the three escapes, and why an unattended **download** resolves this automatically while a
+>   re-file deliberately does not.
+
+#### Occupied episode slots
+
+An episode slot is `(season, episode)` **inside one library root** — judged from the files actually on
+disk and the numbers they state, never from a path-existence test. Two differently-named files can make
+the same claim (`Wayside - S01E01.mkv` and `S01E01 - Pull My Pigtail.mkv`), which is why this is not a
+filename comparison.
+
+**Two dispositions, one policy.** Both paths that can land an episode share the same detection and
+deliberately diverge in what they do about it:
+
+| Path | On an occupied slot |
+|---|---|
+| **Download** placement (unattended) | **Reroutes**: the whole download is filed into a sibling `{Series} (2)` folder (`(3)`, … as needed). Nobody named a destination — the series folder came from a parser — so moving a guess aside violates no stated intent, and refusing would discard an already-paid-for payload. |
+| **`ConvertType` / `Reclassify`** (user-initiated) | **Refuses `400`, moves nothing.** You named the destination, so rerouting would return success while filing the item under a name you did not choose — and this path is the manual override for the other one, so it must be able to fail loudly. |
+
+Verified live on 10.11.11 with every metadata provider disabled: two files claiming one episode produce
+**two separate `Episode` items, each with one `MediaSource`** — Jellyfin does *not* merge them into one
+item with two versions, and a filename-level tag (`… - [1080p].mkv`) does not help because the bracket is
+parsed off. Separation has to happen at the **folder** level.
+
+The `400` body names the holder's exact path and all three escapes:
+
+```
+Episode S01E01 of 'Wayside' already exists at '/tv/Wayside/Season 01/Wayside - S01E01.mkv'.
+JellyFetch refused to overwrite it and moved NOTHING. Choose one: retry with an explicit
+Season/Episode if this file is a different episode; retry with a different SeriesName if it is
+a different show; or retry with an explicit LibraryId to keep this second version in another
+library. (Unattended DOWNLOADS resolve this automatically by filing into a 'Wayside (2)' folder
+— a re-file does not, because you named the destination and only you can say which of these you
+meant.)
+```
+
+All three escapes are real on **both** endpoints that can emit this message — `ConvertType` and
+`Reclassify` each accept `SeriesName`, `Season`, `Episode` **and** `LibraryId`:
+
+| Escape | Send | Use when |
+|---|---|---|
+| Re-number | `Season` / `Episode` | the source was mis-numbered — this is the most common cause, and no reroute would fix it |
+| Rename | a different `SeriesName` | it is genuinely a different show (`The Office` UK/US), or you want the manual equivalent of the download path's `{Series} (2)` |
+| Re-target | `LibraryId` | it is a second encode you want to keep — put it in another library |
+
+> **`LibraryId` on `ConvertType` is newer than the message.** Until it was added, `ConvertType` had no
+> `LibraryId` field at all, so a client following that third escape got a **`202` with the value
+> silently discarded** (unknown JSON properties bind silently) and the item filed into the default
+> root — a success response that quietly overrode a stated intent, which is exactly what the refusal
+> exists to prevent. There was no workaround either: `ChangeLibrary` keeps the item's *kind*, and
+> `ConvertType` re-resolved the root by category, so no sequence of calls could land a converted-to-Series
+> item in a non-default `tvshows` library. If you target a server older than this, expect that behaviour.
+
+> **"Already exists" is a fact about ONE root, not a global one.** Because the destination root is chosen
+> by `TargetType` (or your `LibraryId`), converting into a series name that exists in a *different*
+> library does **not** collide — it creates a second same-named series in the target library. That is the
+> `LibraryId` escape working as intended, but it means a slot being "free" is always relative to the root
+> you are actually filing into.
 
 #### Why the episode name is in the file name
 

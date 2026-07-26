@@ -274,21 +274,82 @@ public sealed class SlotOccupancyRegressionTests : IDisposable
 
     /// <summary>
     /// A refusal is only coherent if it names a way past itself. This pins that the message states the
-    /// holder AND every escape the endpoint really offers — and the next test proves those escapes
-    /// actually work, because advice that does not is worse than silence.
+    /// holder and that nothing moved — the parts that are pure TEXT and can only be asserted as text.
+    ///
+    /// <para>The escapes it names are NOT asserted here, deliberately. See
+    /// <see cref="Every_knob_the_refusal_names_exists_on_every_endpoint_that_can_emit_it"/> — asserting
+    /// that the message CONTAINS the word "LibraryId" is what let a real defect ship.</para>
     /// </summary>
     [Fact]
-    public void The_refusal_names_the_holder_and_every_escape_the_endpoint_offers()
+    public void The_refusal_names_the_holder_and_says_nothing_moved()
     {
         var message = OccupiedSlotRouting.DescribeRefusal("Wayside", 1, 1, "/tv/Wayside/Season 01/x.mkv");
 
         Assert.Contains("/tv/Wayside/Season 01/x.mkv", message, StringComparison.Ordinal);
         Assert.Contains("S01E01", message, StringComparison.Ordinal);
         Assert.Contains("moved NOTHING", message, StringComparison.Ordinal);
-        Assert.Contains("Season/Episode", message, StringComparison.Ordinal);   // re-number
-        Assert.Contains("SeriesName", message, StringComparison.Ordinal);       // rename
-        Assert.Contains("LibraryId", message, StringComparison.Ordinal);        // re-target
         Assert.Contains("Wayside (2)", message, StringComparison.Ordinal);      // what downloads do instead
+    }
+
+    /// <summary>
+    /// THE REAL INVARIANT: every knob the refusal tells the user to retry with must actually EXIST on
+    /// every request DTO that can receive that retry.
+    ///
+    /// <para><b>Why this test is shaped like this.</b> Its predecessor asserted
+    /// <c>Assert.Contains("LibraryId", message)</c> — i.e. that the TEXT mentioned the word. It passed
+    /// green while <see cref="ConvertTypeRequest"/> had no <c>LibraryId</c> property at all, so a test
+    /// literally named "...every escape the endpoint offers" was certifying an escape the endpoint did
+    /// not offer. Verified live: sending <c>LibraryId</c> to <c>ConvertType</c> returned HTTP 202 with
+    /// the value silently discarded (ASP.NET drops unknown JSON properties) and the item filed into the
+    /// default root — a success response that overrode a stated intent, which is precisely what the
+    /// refusal exists to prevent. That is W-106 in its purest form: an invariant keyed on a generated
+    /// message that asserted the WORDS instead of the CAPABILITY they describe. Asserting text against
+    /// text is a tautology; the message and the assertion were derived from the same belief, so nothing
+    /// could ever contradict them.</para>
+    ///
+    /// <para><b>Why it derives the knob list instead of hardcoding one.</b> A hardcoded list of escapes
+    /// would need updating in lockstep with the message — the same coupling that failed. Instead the
+    /// vocabulary IS the union of both DTOs' property names, so the test maintains itself: name a knob
+    /// in the message that only one caller has, and this fails. The message may safely describe shared
+    /// POLICY; it may not describe per-caller KNOBS, and this is what enforces that distinction.</para>
+    /// </summary>
+    [Fact]
+    public void Every_knob_the_refusal_names_exists_on_every_endpoint_that_can_emit_it()
+    {
+        // Both callers of DescribeRefusal: the item-scoped convert and the job-scoped re-file. One
+        // shared message; if it names a knob, BOTH must honour it.
+        var callers = new[] { typeof(ConvertTypeRequest), typeof(ReclassifyJobRequest) };
+
+        var message = OccupiedSlotRouting.DescribeRefusal("Wayside", 1, 1, "/tv/Wayside/Season 01/x.mkv");
+
+        var knobVocabulary = callers
+            .SelectMany(t => t.GetProperties().Select(p => p.Name))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        var namedByMessage = knobVocabulary
+            .Where(name => message.Contains(name, StringComparison.Ordinal))
+            .ToList();
+
+        // Guard against a vacuous pass: if the message stopped naming ANY knob, the loop below would
+        // succeed trivially while the refusal had quietly become "stuck" with no way past it.
+        Assert.NotEmpty(namedByMessage);
+
+        foreach (var caller in callers)
+        {
+            var offered = caller.GetProperties().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+
+            foreach (var knob in namedByMessage)
+            {
+                Assert.True(
+                    offered.Contains(knob),
+                    $"The occupied-slot refusal tells the caller to retry with '{knob}', but "
+                    + $"{caller.Name} has no such property — so that advice is unfollowable on that "
+                    + "endpoint, and (because unknown JSON properties bind silently) following it "
+                    + "yields a 202 with the value discarded. Either add the property or stop naming "
+                    + "it in the shared message.");
+            }
+        }
     }
 
     [Fact]
