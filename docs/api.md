@@ -602,7 +602,11 @@ Destination root & layout produced:
 
 - **→ Movie**: `{movies library}/{Title (Year)}/{Title (Year)}{ext}` + a `<movie>` NFO. Multiple source
   files (a mis-typed multi-file series) land in the same movie folder (`… - part2`, …).
-- **→ Series**: `{tvshows library}/{SeriesName}/Season NN/{SeriesName} - SxxEyy{ext}` + a `tvshow.nfo`.
+- **→ Series**: `{tvshows library}/{SeriesName}/Season NN/SxxEyy - {episode name}{ext}` + a
+  `tvshow.nfo`, plus a per-episode `SxxEyy - {episode name}.nfo` carrying `<title>`/`<showtitle>`.
+  The **episode name is preserved** from the source file name (`001 - Wayside Story 1.mkv` ⇒
+  `S01E01 - Wayside Story 1.mkv`); when the source states no name, the file is just `SxxEyy{ext}` with
+  no sidecar. See **[Why the episode name is in the file name](#why-the-episode-name-is-in-the-file-name)**.
 - **→ Other**: `{movies library}/{Title (Year)}/{Title (Year)}{ext}` + a `<movie>` NFO — the same titled
   layout as Movie, only the intent differs; the destination library's own type decides what it becomes
   on rescan.
@@ -626,10 +630,37 @@ Destination root & layout produced:
 >   converted episode**. Converting N episodes one at a time now yields `E01…EN`, all intact.
 > - An **existing `tvshow.nfo` is never rewritten** — a series sidecar is a write-if-absent artifact, so
 >   converting a second episode into an existing series cannot rename that series to the episode's title.
-> - A genuine collision (a *different* file already at the computed target) **fails with `400` and moves
->   nothing at all** — the whole move plan is validated before the first byte moves. Nothing is ever
+> - A genuine collision (a *different* file already claiming the computed **episode number**) **fails with
+>   `400` and moves nothing at all** — the whole move plan is validated before the first byte moves. Nothing is ever
 >   silently overwritten, and nothing is silently renamed to `… (1)` either (Jellyfin would ingest that as
 >   a bogus alternate version).
+
+#### Why the episode name is in the file name
+
+Measured against a live Jellyfin 10.11.11 with **every metadata provider disabled** (the only way to
+see what our own on-disk output actually carries):
+
+| What Jellyfin reads | Where it comes from |
+|---|---|
+| Series | the **folder** — never the file name. A file called `S01E01 - Foo.mkv` with no series name at all resolves into the correct series. |
+| Season / Episode | the **file name** (`SxxEyy`, `1x02`, …). |
+| Episode **title** | **only an NFO.** Jellyfin has no file-name notion of an episode title: the named capture groups across its entire episode-expression list are `seriesname`, `seasonnumber`, `epnumber`, `endingepnumber` — there is no title group, and trailing text is discarded. |
+
+With no sidecar and no provider match, an episode's displayed name is the **whole file-name stem**,
+verbatim. That is why both carriers are written, and why neither is redundant:
+
+- The **sidecar** is the only thing that yields a clean title (`"Wayside Story 1"`).
+- The **file name** is the only thing that survives sidecar loss — and it degrades to
+  `"S01E01 - Wayside Story 1"`, which is ugly but **complete**. The previous
+  `{SeriesName} - SxxEyy` layout degraded to `"Wayside Converted - S01E01"`, with the user's own
+  descriptive name gone from disk entirely.
+
+The series name is deliberately **not** repeated in the file name: Jellyfin takes it from the folder,
+so repeating it only lengthens the stem that gets displayed when no sidecar survives.
+
+> **Consequence for a same-type library move:** an already-conventionally-named
+> `The Show - S02E05.mkv` is re-filed as `S02E05.mkv`. Numbering and series resolution are unaffected
+> (the series is the folder, which moves with it), but the file name does change.
 
 `202 Accepted` with a **rescan-pending** result:
 

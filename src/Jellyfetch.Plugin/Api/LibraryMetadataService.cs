@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Jellyfetch.Plugin.Configuration;
 using Jellyfetch.Plugin.Download;
 using Jellyfetch.Plugin.Jobs;
+using Jellyfetch.Plugin.Media;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Controller.Entities;
@@ -1388,14 +1389,91 @@ internal static class TypeConversionLayout
         var itemDir = Path.Combine(root, series);
 
         var plan = PlanSeriesTargets(itemDir, series, videoFiles, declaredSeason, declaredFirstEpisode);
-        var moved = ExecutePlan(plan);
+        var moved = ExecutePlan(plan.Select(p => (p.Source, p.Target)).ToList());
 
         // tvshow.nfo is a WRITE-IF-ABSENT series-level artifact (I-139), not this item's own sidecar:
         // converting a second episode into an existing series must NOT rewrite that series' name/year to
         // the episode's. Only the first writer (the one that creates the series folder) seeds it.
         WriteTextIfAbsent(Path.Combine(itemDir, "tvshow.nfo"), BuildTvShowNfo(seriesName, year));
+
+        WriteEpisodeSidecars(plan, seriesName);
         return (moved, itemDir);
     }
+
+    /// <summary>
+    /// Writes the per-episode <c>&lt;episodedetails&gt;</c> sidecar for every planned file that carried
+    /// a descriptive name, so the episode shows a CLEAN title rather than the file-name stem.
+    ///
+    /// <para>Two carriers, on purpose, because they fail differently (both measured live against
+    /// Jellyfin 10.11.11 with all metadata providers disabled). The FILE NAME is the durable one: it
+    /// cannot be separated from the media, and with no sidecar and no provider Jellyfin displays the
+    /// whole stem — so <c>"S01E01 - Wayside Story 1"</c> degrades to an ugly-but-complete title
+    /// instead of a destroyed one. The SIDECAR is the correct one: it is the only thing that makes
+    /// Jellyfin show exactly <c>"Wayside Story 1"</c>. Neither subsumes the other.</para>
+    ///
+    /// <para>No description ⇒ no sidecar. The sidecar exists solely to carry information that would
+    /// otherwise be lost; writing an empty-titled one for <c>"001.mkv"</c> would carry nothing and
+    /// would only pin a fabricated title in front of whatever a metadata provider could have supplied.
+    /// Season/episode numbers are deliberately NOT written either: the file name is the proven
+    /// authority for numbering here, and a second, silently-outranking source of the same fact is
+    /// exactly the trap the download path hit (an NFO whose episode number contradicted the file name
+    /// it sat beside). This sidecar asserts one thing — the title.</para>
+    ///
+    /// <para>Sidecar writing is best-effort: the files are already correctly placed and numbered by
+    /// the time we get here, so a failure to write a title hint must not fail — or worse, half-undo —
+    /// a completed convert.</para>
+    /// </summary>
+    /// <param name="plan">The executed plan (targets and their preserved descriptions).</param>
+    /// <param name="seriesName">The series name, written as <c>&lt;showtitle&gt;</c>.</param>
+    private static void WriteEpisodeSidecars(List<SeriesPlanEntry> plan, string seriesName)
+    {
+        foreach (var entry in plan)
+        {
+            if (string.IsNullOrWhiteSpace(entry.EpisodeTitle) || !File.Exists(entry.Target))
+            {
+                continue;
+            }
+
+            try
+            {
+                WriteText(
+                    Path.ChangeExtension(entry.Target, ".nfo"),
+                    EpisodeNfoBody.Build(entry.EpisodeTitle!, seriesName));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlacementPermissionException)
+            {
+                // The video is placed and correctly numbered; the title hint is an enhancement.
+                // Losing it must never turn a successful convert into a failed one.
+            }
+        }
+    }
+
+    /// <summary>
+    /// The filesystem-safe descriptive name to carry over from a source file, or null when it states
+    /// none. A description made up entirely of path-invalid characters sanitizes to nothing and is
+    /// treated as absent rather than filed as the literal word "Untitled".
+    /// </summary>
+    /// <param name="source">The source file path.</param>
+    /// <returns>The sanitized description, or null.</returns>
+    private static string? DescriptionFor(string source)
+    {
+        var raw = EpisodeOrdinal.DescriptiveRemainder(Path.GetFileNameWithoutExtension(source));
+        if (raw is null)
+        {
+            return null;
+        }
+
+        var safe = Sanitize(raw);
+        return safe.Equals("Untitled", StringComparison.Ordinal) && !raw.Contains("Untitled", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : safe;
+    }
+
+    /// <summary>One planned episode move: where it comes from, where it lands, and the description preserved for it.</summary>
+    /// <param name="Source">The source file.</param>
+    /// <param name="Target">The target path.</param>
+    /// <param name="EpisodeTitle">The descriptive name carried over, or null when the source stated none.</param>
+    private readonly record struct SeriesPlanEntry(string Source, string Target, string? EpisodeTitle);
 
     /// <summary>
     /// Builds the (source → target) plan for a series layout: resolves each file's season/episode by the
@@ -1409,28 +1487,45 @@ internal static class TypeConversionLayout
     /// <param name="declaredFirstEpisode">Explicit first-episode number, or null.</param>
     /// <returns>The validated move plan.</returns>
     /// <exception cref="FileCollisionException">A target is already occupied, or two sources resolve to the same target.</exception>
-    private static List<(string Source, string Target)> PlanSeriesTargets(
+    private static List<SeriesPlanEntry> PlanSeriesTargets(
         string itemDir,
         string series,
         List<string> videoFiles,
         int? declaredSeason,
         int? declaredFirstEpisode)
     {
-        var plan = new List<(string Source, string Target)>();
-        var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var plan = new List<SeriesPlanEntry>();
+
+        // Occupancy is keyed on the SEASON/EPISODE SLOT, never on the target path. Two files that
+        // claim E01 collide even when their descriptive names (and therefore their file names) differ
+        // — the episode number is the identity claim, the description is decoration. Path-keyed
+        // checking would also have gone blind the moment the naming scheme changed: a season folder
+        // holding the older "{Series} - S01E01.mkv" must still be seen as occupying E01.
+        var taken = new HashSet<(int Season, int Episode)>();
 
         // Per-season "next free episode" counters, seeded lazily from what is ALREADY on disk in that
         // season folder — this is what makes numbering continue across separate conversion calls.
         var nextFree = new Dictionary<int, int>();
 
-        string TargetFor(int season, int episode, string ext) => Path.Combine(
-            SeasonDir(itemDir, season),
-            string.Format(CultureInfo.InvariantCulture, "{0} - S{1:D2}E{2:D2}{3}", series, season, episode, ext));
+        // The series name is deliberately absent from the file name: Jellyfin takes the series from
+        // the FOLDER (verified live), so repeating it here buys nothing and costs the room that the
+        // episode's own descriptive name needs.
+        string TargetFor(int season, int episode, string? description, string ext)
+        {
+            var marker = string.Format(CultureInfo.InvariantCulture, "S{0:D2}E{1:D2}", season, episode);
+            var stem = string.IsNullOrEmpty(description) ? marker : marker + " - " + description;
+            return Path.Combine(SeasonDir(itemDir, season), stem + ext);
+        }
 
         for (var i = 0; i < videoFiles.Count; i++)
         {
             var source = videoFiles[i];
             var ext = Path.GetExtension(source);
+
+            // Extracted from the SOURCE name regardless of how the number below is decided, so an
+            // explicitly declared episode number still keeps the description ("001 - Foo" declared as
+            // E05 ⇒ "S01E05 - Foo").
+            var description = DescriptionFor(source);
 
             int season;
             int episode;
@@ -1457,7 +1552,7 @@ internal static class TypeConversionLayout
                     next = NextFreeEpisodeNumber(SeasonDir(itemDir, season));
                 }
 
-                while (taken.Contains(TargetFor(season, next, ext)) || File.Exists(TargetFor(season, next, ext)))
+                while (taken.Contains((season, next)) || FindEpisodeSlotHolder(SeasonDir(itemDir, season), next) is not null)
                 {
                     next++;
                 }
@@ -1466,26 +1561,26 @@ internal static class TypeConversionLayout
                 nextFree[season] = next + 1;
             }
 
-            var target = TargetFor(season, episode, ext);
+            var target = TargetFor(season, episode, description, ext);
 
-            // Validate NOW, before a single byte moves. Reaching here with an occupied target means an
+            // Validate NOW, before a single byte moves. Reaching here with an occupied slot means an
             // EXPLICIT claim (declared or parsed) collided — a human decision, so refuse loudly.
-            if (!taken.Add(target))
+            if (!taken.Add((season, episode)))
             {
                 throw SafeFileMove.Collision(target);
             }
 
-            if (File.Exists(target))
+            if (FindEpisodeSlotHolder(SeasonDir(itemDir, season), episode) is { } holder)
             {
                 throw new FileCollisionException(
-                    $"Episode S{season:D2}E{episode:D2} of '{series}' already exists at '{target}'. "
+                    $"Episode S{season:D2}E{episode:D2} of '{series}' already exists at '{holder}'. "
                     + "JellyFetch refused to overwrite it and moved NOTHING. If this file is a different "
                     + "episode, retry with an explicit Season/Episode; if it is the same one, it is "
                     + "already in the library.",
-                    target);
+                    holder);
             }
 
-            plan.Add((source, target));
+            plan.Add(new SeriesPlanEntry(source, target, description));
         }
 
         return plan;
@@ -1528,6 +1623,44 @@ internal static class TypeConversionLayout
         }
 
         return highest + 1;
+    }
+
+    /// <summary>
+    /// Returns the media file in <paramref name="seasonDir"/> that already claims
+    /// <paramref name="episode"/>, or null when the slot is free.
+    ///
+    /// <para>Occupancy must be judged by the episode NUMBER a file states, not by whether one exact
+    /// path exists. The two differ the moment file names carry a descriptive suffix: <c>S01E01.mkv</c>,
+    /// <c>S01E01 - Foo.mkv</c> and the older <c>Wayside - S01E01.mkv</c> are three different paths all
+    /// claiming episode 1, and a path-keyed check would happily file a second one beside the first —
+    /// which Jellyfin then ingests as duplicate versions of one episode with unrecoverable ordering.
+    /// This also keeps the never-overwrite guarantee true for libraries laid out by an older build.</para>
+    /// </summary>
+    /// <param name="seasonDir">The destination season directory (may not exist).</param>
+    /// <param name="episode">The episode number to test.</param>
+    /// <returns>The occupying file's path, or null.</returns>
+    public static string? FindEpisodeSlotHolder(string seasonDir, int episode)
+    {
+        if (!Directory.Exists(seasonDir))
+        {
+            return null;
+        }
+
+        foreach (var file in Directory.EnumerateFiles(seasonDir))
+        {
+            if (!_ghostMediaExtensions.Contains(Path.GetExtension(file)))
+            {
+                continue;
+            }
+
+            if (EpisodeOrdinal.TryParse(Path.GetFileNameWithoutExtension(file), out _, out var existing)
+                && existing == episode)
+            {
+                return file;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -1942,6 +2075,19 @@ internal static class EpisodeOrdinal
         @"^\s*(\d{1,3})\s*[-–_.]",
         System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
+    /// <summary>A stem that is nothing but a short number — a bare ordinal carrying no description.</summary>
+    private static readonly System.Text.RegularExpressions.Regex _bareOrdinal = new(
+        @"^\d{1,3}$",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>Leading whitespace plus at most one separator, i.e. the join between an ordinal and its description.</summary>
+    private static readonly System.Text.RegularExpressions.Regex _leadingSeparator = new(
+        @"^\s*[-–_.]?\s*",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>Cap on the preserved description, leaving headroom for the "SxxEyy - " prefix and the extension.</summary>
+    private const int MaxRemainderLength = 150;
+
     /// <summary>
     /// Tries to read a season/episode pair out of a file name (extension already stripped).
     /// </summary>
@@ -1985,6 +2131,87 @@ internal static class EpisodeOrdinal
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Extracts the DESCRIPTIVE part of a file name — the human-meaningful text that is not the
+    /// ordinal — so a re-ingest layout can carry it across instead of destroying it.
+    ///
+    /// <para><b>Why this is needed at all.</b> Measured against a live Jellyfin 10.11.11 with every
+    /// metadata provider disabled: Jellyfin resolves the SERIES from the folder and the SEASON/EPISODE
+    /// from the file name, but it has no notion of an episode TITLE in a file name — the only named
+    /// capture groups in its entire episode-expression list (<c>Emby.Naming</c>) are
+    /// <c>seriesname</c>, <c>seasonnumber</c>, <c>epnumber</c> and <c>endingepnumber</c>, and trailing
+    /// text is swallowed by <c>[^\\/]*$</c>. With no provider match and no NFO, an episode's displayed
+    /// name is the WHOLE file-name stem, verbatim. That is precisely why the old
+    /// <c>{Series} - SxxEyy</c> layout was lossy for Creative-Commons/archive.org content: it rewrote
+    /// <c>"001 - Wayside Story 1"</c> to a stem containing no trace of "Wayside Story 1", and only a
+    /// TMDb match made that look survivable.</para>
+    ///
+    /// <para>The rule: everything AFTER the ordinal match is the description; when no ordinal is
+    /// stated at all, the whole name is the description (a plain <c>"Wayside Story 1.mkv"</c> is all
+    /// title). Text BEFORE the ordinal is dropped — in practice that is the redundant series name,
+    /// which Jellyfin takes from the folder anyway (verified live: files carrying no series name at
+    /// all resolved into the correct series).</para>
+    ///
+    /// <para>Known edge, accepted deliberately: a title that legitimately BEGINS with a separator
+    /// character (<c>".hack//Sign"</c>) loses that leading character when it directly follows an
+    /// <c>SxxEyy</c> marker, because one leading separator is stripped. Dot-separated scene names
+    /// (<c>"S01E01.The.Title"</c>) are far more common in this domain than dot-initial titles, and the
+    /// alternative — keeping the dot — is wrong far more often.</para>
+    /// </summary>
+    /// <param name="fileNameWithoutExtension">The file name to inspect (extension already stripped).</param>
+    /// <returns>The descriptive remainder, or null when the name is nothing but an ordinal.</returns>
+    public static string? DescriptiveRemainder(string? fileNameWithoutExtension)
+    {
+        if (string.IsNullOrWhiteSpace(fileNameWithoutExtension))
+        {
+            return null;
+        }
+
+        var name = fileNameWithoutExtension!;
+
+        // Same three shapes, same precedence as TryParse — the remainder is defined by whichever
+        // ordinal the numbering logic itself would have used, so the two can never disagree about
+        // where the number ends and the description begins.
+        foreach (var rx in new[] { _seasonEpisode, _crossNotation, _leadingOrdinal })
+        {
+            var m = rx.Match(name);
+            if (m.Success)
+            {
+                return Clean(name[(m.Index + m.Length)..]);
+            }
+        }
+
+        // A stem that is NOTHING but a short number ("001.mkv") is a bare ordinal with no description,
+        // even though TryParse rejects it (it demands a separator before it will read a number out of
+        // a name). Without this it would fall through to "no ordinal ⇒ the whole name is the title"
+        // and produce the absurd "S01E01 - 001.mkv". The 1–3 digit bound is _leadingOrdinal's own, and
+        // it is what keeps a genuinely numeric TITLE — "2012.mkv" — from being erased as an ordinal.
+        return _bareOrdinal.IsMatch(name.Trim()) ? null : Clean(name);
+    }
+
+    /// <summary>
+    /// Trims the leading separator run (whitespace plus at most ONE <c>- – _ .</c>) and any trailing
+    /// separator junk, then caps the length so the composed file name stays comfortably inside the
+    /// 255-byte limit every common filesystem imposes.
+    /// </summary>
+    /// <param name="value">The raw remainder.</param>
+    /// <returns>The cleaned remainder, or null when nothing meaningful is left.</returns>
+    private static string? Clean(string value)
+    {
+        var trimmed = _leadingSeparator.Replace(value, string.Empty).TrimEnd(' ', '-', '–', '_', '.');
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return null;
+        }
+
+        // A source stem can already sit near the filesystem limit; prefixing "SxxEyy - " would push it
+        // over and turn a rename into an IOException. Truncating loses characters, failing loses the
+        // whole convert.
+        return trimmed.Length > MaxRemainderLength
+            ? trimmed[..MaxRemainderLength].TrimEnd(' ', '-', '–', '_', '.')
+            : trimmed;
     }
 }
 

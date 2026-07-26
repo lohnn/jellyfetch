@@ -83,8 +83,8 @@ public sealed class TypeConversionSafetyTests : IDisposable
         Assert.Equal(Path.Combine(_seriesRoot, "Wayside"), itemDir1);
 
         // Distinct episode files, numbered from the source ordinals (NOT restarting at E01).
-        Assert.Equal(Path.Combine(itemDir1, "Season 01", "Wayside - S01E01.mp4"), moved1[0]);
-        Assert.Equal(Path.Combine(itemDir1, "Season 01", "Wayside - S01E02.mp4"), moved2[0]);
+        Assert.Equal(Path.Combine(itemDir1, "Season 01", "S01E01 - Wayside Pilot.mp4"), moved1[0]);
+        Assert.Equal(Path.Combine(itemDir1, "Season 01", "S01E02 - Wayside Second.mp4"), moved2[0]);
 
         // BOTH files still exist, with their ORIGINAL bytes. This is the assertion the old code failed.
         Assert.True(File.Exists(moved1[0]), "episode 1 must survive the second conversion");
@@ -108,8 +108,8 @@ public sealed class TypeConversionSafetyTests : IDisposable
         var (moved1, _) = TypeConversionLayout.LayOutAsSeries(_seriesRoot, "No Numbers", null, new List<string> { first });
         var (moved2, _) = TypeConversionLayout.LayOutAsSeries(_seriesRoot, "No Numbers", null, new List<string> { second });
 
-        Assert.EndsWith("No Numbers - S01E01.mkv", moved1[0], StringComparison.Ordinal);
-        Assert.EndsWith("No Numbers - S01E02.mkv", moved2[0], StringComparison.Ordinal);
+        Assert.EndsWith("S01E01 - alpha.mkv", moved1[0], StringComparison.Ordinal);
+        Assert.EndsWith("S01E02 - beta.mkv", moved2[0], StringComparison.Ordinal);
         Assert.Equal("ALPHA", File.ReadAllText(moved1[0]));
         Assert.Equal("BETA", File.ReadAllText(moved2[0]));
     }
@@ -132,7 +132,7 @@ public sealed class TypeConversionSafetyTests : IDisposable
         for (var i = 1; i <= 10; i++)
         {
             Assert.Equal($"BYTES-{i}", File.ReadAllText(expected[i - 1]));
-            Assert.EndsWith($"S01E{i:D2}.mp4", expected[i - 1], StringComparison.Ordinal);
+            Assert.EndsWith($"S01E{i:D2} - Episode {i}.mp4", expected[i - 1], StringComparison.Ordinal);
         }
     }
 
@@ -192,8 +192,8 @@ public sealed class TypeConversionSafetyTests : IDisposable
             _seriesRoot, "Mixed", null, new List<string> { numbered, plain });
 
         var season = Path.Combine(itemDir, "Season 01");
-        Assert.Equal(Path.Combine(season, "Mixed - S01E01.mkv"), moved[0]);
-        Assert.Equal(Path.Combine(season, "Mixed - S01E02.mkv"), moved[1]);
+        Assert.Equal(Path.Combine(season, "S01E01 - Numbered.mkv"), moved[0]);
+        Assert.Equal(Path.Combine(season, "S01E02 - just a file.mkv"), moved[1]);
         Assert.Equal("NUM", File.ReadAllText(moved[0]));
         Assert.Equal("PLAIN", File.ReadAllText(moved[1]));
     }
@@ -356,8 +356,8 @@ public sealed class TypeConversionSafetyTests : IDisposable
         var (moved, itemDir) = TypeConversionLayout.LayOutAsSeries(
             _seriesRoot, "The Show", 2001, new List<string> { e5, e6 });
 
-        Assert.Equal(Path.Combine(itemDir, "Season 02", "The Show - S02E05.mkv"), moved[0]);
-        Assert.Equal(Path.Combine(itemDir, "Season 02", "The Show - S02E06.mkv"), moved[1]);
+        Assert.Equal(Path.Combine(itemDir, "Season 02", "S02E05.mkv"), moved[0]);
+        Assert.Equal(Path.Combine(itemDir, "Season 02", "S02E06.mkv"), moved[1]);
         Assert.Equal("S2E5", File.ReadAllText(moved[0]));
         Assert.Equal("S2E6", File.ReadAllText(moved[1]));
     }
@@ -383,7 +383,7 @@ public sealed class TypeConversionSafetyTests : IDisposable
         var (moved, itemDir) = TypeConversionLayout.LayOutAsSeries(
             _seriesRoot, "Declared", null, new List<string> { src }, declaredSeason: 3, declaredFirstEpisode: 7);
 
-        Assert.Equal(Path.Combine(itemDir, "Season 03", "Declared - S03E07.mp4"), moved[0]);
+        Assert.Equal(Path.Combine(itemDir, "Season 03", "S03E07 - Mislabelled.mp4"), moved[0]);
         Assert.True(File.Exists(moved[0]));
     }
 

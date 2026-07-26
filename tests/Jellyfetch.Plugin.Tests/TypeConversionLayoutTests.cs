@@ -90,7 +90,7 @@ public sealed class TypeConversionLayoutTests : IDisposable
         var expectedDir = Path.Combine(_targetRoot, "My Show");
         Assert.Equal(expectedDir, itemDir);
 
-        var expectedFile = Path.Combine(expectedDir, "Season 01", "My Show - S01E01.mp4");
+        var expectedFile = Path.Combine(expectedDir, "Season 01", "S01E01 - the movie.mp4");
         Assert.Single(moved);
         Assert.Equal(expectedFile, moved[0]);
         Assert.True(File.Exists(expectedFile));
@@ -127,9 +127,9 @@ public sealed class TypeConversionLayoutTests : IDisposable
         var (moved, itemDir) = TypeConversionLayout.LayOutAsSeries(_targetRoot, "Trilogy", null, new List<string> { a, b, c });
 
         var seasonDir = Path.Combine(itemDir, "Season 01");
-        Assert.Equal(Path.Combine(seasonDir, "Trilogy - S01E01.mkv"), moved[0]);
-        Assert.Equal(Path.Combine(seasonDir, "Trilogy - S01E02.mkv"), moved[1]);
-        Assert.Equal(Path.Combine(seasonDir, "Trilogy - S01E03.mkv"), moved[2]);
+        Assert.Equal(Path.Combine(seasonDir, "S01E01 - one.mkv"), moved[0]);
+        Assert.Equal(Path.Combine(seasonDir, "S01E02 - two.mkv"), moved[1]);
+        Assert.Equal(Path.Combine(seasonDir, "S01E03 - three.mkv"), moved[2]);
     }
 
     [Fact]

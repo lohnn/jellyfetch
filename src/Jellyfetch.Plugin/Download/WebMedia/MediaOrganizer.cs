@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.Text;
+using Jellyfetch.Plugin.Media;
 
 namespace Jellyfetch.Plugin.Download.WebMedia;
 
@@ -306,34 +307,21 @@ internal sealed class MediaOrganizer
 
     private static string BuildEpisodeNfo(MediaMetadata meta) => BuildEpisodeNfoInternal(meta, plot: null, aired: null);
 
-    private static string BuildEpisodeNfoInternal(MediaMetadata meta, string? plot, string? aired)
-    {
-        var sb = new StringBuilder();
-        sb.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
-        sb.AppendLine("<episodedetails>");
-        sb.AppendLine("  <title>" + Xml(meta.Title) + "</title>");
-        if (!string.IsNullOrWhiteSpace(meta.SeriesName))
-        {
-            sb.AppendLine("  <showtitle>" + Xml(meta.SeriesName!) + "</showtitle>");
-        }
-
-        sb.AppendLine("  <season>" + (meta.SeasonNumber ?? 1).ToString(CultureInfo.InvariantCulture) + "</season>");
-        sb.AppendLine("  <episode>" + (meta.EpisodeNumber ?? 0).ToString(CultureInfo.InvariantCulture) + "</episode>");
-
-        // Carried over verbatim from svtplay-dl's probe NFO when present (do not fabricate).
-        if (!string.IsNullOrWhiteSpace(plot))
-        {
-            sb.AppendLine("  <plot>" + Xml(plot!.Trim()) + "</plot>");
-        }
-
-        if (!string.IsNullOrWhiteSpace(aired))
-        {
-            sb.AppendLine("  <aired>" + Xml(aired!.Trim()) + "</aired>");
-        }
-
-        sb.AppendLine("</episodedetails>");
-        return sb.ToString();
-    }
+    // The XML BODY is rendered by the shared Jellyfetch.Plugin.Media.EpisodeNfoBody so the download
+    // path and the library re-ingest path cannot drift (I-139 / W-058 were each fixed in one of the
+    // two parallel paths and not the other). The SEMANTICS below stay here because they are this
+    // path's own: svtplay-dl's probe always states a kind, so an unknown season/episode is defaulted
+    // (1 / 0) and always emitted, whereas the re-ingest path omits both and lets the filename speak.
+    // Output is byte-identical to the previous inline builder — MediaOrganizerTests /
+    // WebMediaDeclaredCategoryTests assert the element shape.
+    private static string BuildEpisodeNfoInternal(MediaMetadata meta, string? plot, string? aired) =>
+        EpisodeNfoBody.Build(
+            meta.Title,
+            meta.SeriesName,
+            meta.SeasonNumber ?? 1,
+            meta.EpisodeNumber ?? 0,
+            plot,
+            aired);
 
     private static string BuildMovieNfo(MediaMetadata meta) => BuildMovieNfoInternal(meta, plot: null, aired: null);
 
