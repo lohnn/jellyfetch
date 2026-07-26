@@ -98,7 +98,10 @@ public class OrdinalPayloadIntegrationTests
             for (var i = 0; i < 3; i++)
             {
                 var child = result.Children[i];
-                var expected = Path.Combine("Wayside", "Season 01", $"Wayside - S01E{i + 1:D2}.mp4");
+                // Rename only what is required: SxxEyy marker, no redundant series prefix, and the
+                // episode's own descriptive name preserved from the source file name.
+                var descriptive = OrdinalPayload[i][6..^4]; // "001 - Wayside Christmas.mp4" -> "Wayside Christmas"
+                var expected = Path.Combine("Wayside", "Season 01", $"S01E{i + 1:D2} - {descriptive}.mp4");
 
                 Assert.Equal(expected, child.RelativePath);
                 Assert.False(Path.IsPathRooted(child.RelativePath), "I-125: must stay root-relative");
@@ -110,6 +113,25 @@ public class OrdinalPayloadIntegrationTests
                 var onDisk = Path.Combine(staging, expected);
                 Assert.True(File.Exists(onDisk), $"expected on disk: {onDisk}");
                 Assert.True(new FileInfo(onDisk).Length > 0, "placed episode must not be empty");
+
+                // SECOND CARRIER: the <episodedetails> sidecar is the only thing Jellyfin will read
+                // a CLEAN episode title from — its episode expressions capture no title group.
+                var nfo = Path.ChangeExtension(onDisk, ".nfo");
+                Assert.True(File.Exists(nfo), $"expected sidecar: {nfo}");
+
+                var xml = File.ReadAllText(nfo);
+                Assert.Contains("<episodedetails>", xml);
+                Assert.Contains($"<title>{descriptive}</title>", xml);
+                Assert.Contains("<showtitle>Wayside</showtitle>", xml);
+                Assert.Contains($"<episode>{i + 1}</episode>", xml);
+                Assert.Contains("<season>1</season>", xml);
+            }
+
+            // Sidecars ride along as produced files so the placer moves them with the videos.
+            Assert.Equal(3, result.Files.Count(f => f.EndsWith(".nfo", StringComparison.OrdinalIgnoreCase)));
+
+            for (var i = 0; i < 3; i++)
+            {
             }
 
             // The flat originals are gone (moved, not copied) and junk was not promoted to episodes.
@@ -185,7 +207,7 @@ public class OrdinalPayloadIntegrationTests
             // movies, and the payload evidence is strong enough to act on.
             Assert.Equal(MediaCategory.Series, result.Metadata.Category);
             Assert.Equal(3, result.Children!.Count);
-            Assert.True(File.Exists(Path.Combine(staging, "Wayside", "Season 01", "Wayside - S01E02.mp4")));
+            Assert.True(File.Exists(Path.Combine(staging, "Wayside", "Season 01", "S01E02 - Bad News Bus.mp4")));
 
             // ...and it ADMITS the guess, in the core's contract shape.
             Assert.NotNull(result.Ambiguity);

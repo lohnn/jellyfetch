@@ -55,9 +55,9 @@ public class SeasonPackChildBuilderTests
         }
 
         // Library-relative layout: {Series}/Season NN/{Series} - SxxEyy.ext
-        Assert.Equal(Rel("The Wire", "Season 01", "The Wire - S01E01.mkv"), episodes[0].RelativePath);
-        Assert.Equal(Rel("The Wire", "Season 01", "The Wire - S01E02.mkv"), episodes[1].RelativePath);
-        Assert.Equal(Rel("The Wire", "Season 01", "The Wire - S01E03.mkv"), episodes[2].RelativePath);
+        Assert.Equal(Rel("The Wire", "Season 01", "S01E01.mkv"), episodes[0].RelativePath);
+        Assert.Equal(Rel("The Wire", "Season 01", "S01E02.mkv"), episodes[1].RelativePath);
+        Assert.Equal(Rel("The Wire", "Season 01", "S01E03.mkv"), episodes[2].RelativePath);
     }
 
     // ---- Single file: builder still returns one spec (no fan-out is the
@@ -73,7 +73,7 @@ public class SeasonPackChildBuilderTests
 
         Assert.Single(episodes);
         Assert.Equal(5, episodes[0].Metadata.EpisodeNumber);
-        Assert.Equal(Rel("Severance", "Season 01", "Severance - S01E05.mkv"), episodes[0].RelativePath);
+        Assert.Equal(Rel("Severance", "Season 01", "S01E05.mkv"), episodes[0].RelativePath);
     }
 
     [Fact]
@@ -99,7 +99,7 @@ public class SeasonPackChildBuilderTests
         var episodes = SeasonPackChildBuilder.Build(pack, files);
 
         Assert.All(episodes, e => Assert.Equal(2, e.Metadata.SeasonNumber));
-        Assert.Equal(Rel("Show Name", "Season 02", "Show Name - S02E01.mkv"), episodes[0].RelativePath);
+        Assert.Equal(Rel("Show Name", "Season 02", "S02E01.mkv"), episodes[0].RelativePath);
     }
 
     [Fact]
@@ -154,7 +154,7 @@ public class SeasonPackChildBuilderTests
 
         Assert.Single(episodes);
         Assert.Equal("The Office", episodes[0].Metadata.SeriesName);
-        Assert.Equal(Rel("The Office", "Season 03", "The Office - S03E01.mkv"), episodes[0].RelativePath);
+        Assert.Equal(Rel("The Office", "Season 03", "S03E01.mkv"), episodes[0].RelativePath);
     }
 
     [Fact]
@@ -166,7 +166,7 @@ public class SeasonPackChildBuilderTests
         var episodes = SeasonPackChildBuilder.Build(pack, files);
 
         Assert.Equal("Unknown", episodes[0].Metadata.SeriesName);
-        Assert.Equal(Rel("Unknown", "Season 01", "Unknown - S01E01.mkv"), episodes[0].RelativePath);
+        Assert.Equal(Rel("Unknown", "Season 01", "S01E01.mkv"), episodes[0].RelativePath);
     }
 
     // ---- ToChildren: 1:1 mapping onto the manager's DownloadChild contract --
@@ -268,9 +268,9 @@ public class SeasonPackChildBuilderTests
 
         Assert.Equal(3, episodes.Count);
 
-        Assert.Equal(Rel("Wayside", "Season 01", "Wayside - S01E01.mp4"), episodes[0].RelativePath);
-        Assert.Equal(Rel("Wayside", "Season 01", "Wayside - S01E02.mp4"), episodes[1].RelativePath);
-        Assert.Equal(Rel("Wayside", "Season 01", "Wayside - S01E03.mp4"), episodes[2].RelativePath);
+        Assert.Equal(Rel("Wayside", "Season 01", "S01E01 - Wayside Christmas.mp4"), episodes[0].RelativePath);
+        Assert.Equal(Rel("Wayside", "Season 01", "S01E02 - Bad News Bus.mp4"), episodes[1].RelativePath);
+        Assert.Equal(Rel("Wayside", "Season 01", "S01E03 - Sideways Stories.mp4"), episodes[2].RelativePath);
 
         for (var i = 0; i < 3; i++)
         {
@@ -319,7 +319,7 @@ public class SeasonPackChildBuilderTests
 
         // ...and the output is in episode order, not manifest order.
         Assert.Equal(new int?[] { 1, 3, 10 }, episodes.Select(e => e.Metadata.EpisodeNumber).ToArray());
-        Assert.Equal(Rel("Wayside", "Season 01", "Wayside - S01E10.mp4"), episodes[2].RelativePath);
+        Assert.Equal(Rel("Wayside", "Season 01", "S01E10 - Tenth.mp4"), episodes[2].RelativePath);
     }
 
     [Fact]
@@ -370,7 +370,7 @@ public class SeasonPackChildBuilderTests
 
         var episodes = SeasonPackChildBuilder.Build(OrdinalPack("Wayside"), files, SeriesIntent.Declared);
 
-        Assert.Equal(Rel("Wayside", "Season 01", "Wayside - S01E01.mp4"), episodes[0].RelativePath);
+        Assert.Equal(Rel("Wayside", "Season 01", "S01E01 - First.mp4"), episodes[0].RelativePath);
         Assert.Equal(Rel("Wayside", "behind-the-scenes.mp4"), episodes[1].RelativePath);
         Assert.Null(episodes[1].Metadata.EpisodeNumber);
     }
@@ -410,6 +410,111 @@ public class SeasonPackChildBuilderTests
         var episodes = SeasonPackChildBuilder.Build(Pack("Show Name", 1), files);
 
         Assert.NotEqual(episodes[0].RelativePath, episodes[1].RelativePath);
+        Assert.Equal(2, episodes.Select(e => e.RelativePath).Distinct().Count());
+    }
+
+    // ==== Keep the episode name: rename only what Jellyfin requires =========
+
+    [Fact]
+    public void Descriptive_episode_name_survives_in_the_file_name_and_the_sidecar()
+    {
+        // "001 - Wayside Christmas.mp4" must NOT collapse to "S01E01 - Wayside Christmas.mp4". The series
+        // prefix is redundant (Jellyfin reads the series from the FOLDER); the SxxEyy marker is
+        // required; the descriptive remainder must survive on disk.
+        var episodes = SeasonPackChildBuilder.Build(
+            OrdinalPack("Wayside"), WaysideFiles, SeriesIntent.Declared);
+
+        Assert.Equal(
+            Rel("Wayside", "Season 01", "S01E01 - Wayside Christmas.mp4"),
+            episodes[0].RelativePath);
+        Assert.Equal(
+            Rel("Wayside", "Season 01", "S01E02 - Bad News Bus.mp4"),
+            episodes[1].RelativePath);
+
+        // Second carrier: the sidecar is the ONLY thing that yields a CLEAN title, because
+        // Jellyfin's episode expressions capture no title group at all.
+        Assert.Equal("Wayside Christmas", episodes[0].EpisodeTitle);
+        Assert.Equal("Bad News Bus", episodes[1].EpisodeTitle);
+
+        // And the child row shows the episode's own name, not the series name repeated.
+        Assert.Equal("Wayside Christmas", episodes[0].Metadata.Title);
+    }
+
+    [Fact]
+    public void A_scene_release_with_no_episode_name_gets_a_bare_marker_and_NO_sidecar()
+    {
+        // The remainder here is release metadata, not a title. Naively preserving it would produce
+        // "S03E01 - 720p HDTV x264 GROUP.mkv" plus an NFO asserting that as the episode name —
+        // worse than the old behaviour. An honest "no title here" is the right answer.
+        var files = new[]
+        {
+            "/staging/Office/The.Office.US.S03E01.720p.HDTV.x264-GROUP.mkv",
+            "/staging/Office/The.Office.US.S03E02.720p.HDTV.x264-GROUP.mkv",
+        };
+
+        var episodes = SeasonPackChildBuilder.Build(Pack("The Office US", 3), files);
+
+        Assert.Equal(Rel("The Office US", "Season 03", "S03E01.mkv"), episodes[0].RelativePath);
+        Assert.Equal(Rel("The Office US", "Season 03", "S03E02.mkv"), episodes[1].RelativePath);
+        Assert.Null(episodes[0].EpisodeTitle);
+        Assert.Null(episodes[1].EpisodeTitle);
+    }
+
+    [Fact]
+    public void A_real_scene_episode_title_is_kept()
+    {
+        var files = new[]
+        {
+            "/staging/BB/Breaking.Bad.S05E14.Ozymandias.1080p.WEB-DL.mkv",
+            "/staging/BB/Breaking.Bad.S05E15.Granite.State.1080p.WEB-DL.mkv",
+        };
+
+        var episodes = SeasonPackChildBuilder.Build(Pack("Breaking Bad", 5), files);
+
+        Assert.Equal(Rel("Breaking Bad", "Season 05", "S05E14 - Ozymandias.mkv"), episodes[0].RelativePath);
+        Assert.Equal("Ozymandias", episodes[0].EpisodeTitle);
+        Assert.Equal("Granite State", episodes[1].EpisodeTitle);
+    }
+
+    // ---- The trap: a name-carrying rename must not defeat the slot guard ----
+
+    [Fact]
+    public void Two_files_claiming_one_episode_slot_cannot_both_be_numbered()
+    {
+        // THE TRAP. With the description in the stem, "S01E01 - Foo.mkv" and "S01E01 - Bar.mkv" are
+        // DIFFERENT PATHS claiming the SAME EPISODE — a path-keyed guard passes both and the library
+        // silently gets two contradictory E01s. The loser must fall back to its original name.
+        var files = new[]
+        {
+            "/staging/Wayside/001 - First Take.mp4",
+            "/staging/Wayside/001 - Alternate Take.mp4",
+        };
+
+        var episodes = SeasonPackChildBuilder.Build(OrdinalPack("Wayside"), files, SeriesIntent.Declared);
+
+        var numbered = episodes.Where(e => e.RelativePath.Contains("S01E01")).ToList();
+        Assert.Single(numbered);
+
+        // Both files still exist, at distinct destinations — nothing is lost or overwritten.
+        Assert.Equal(2, episodes.Select(e => e.RelativePath).Distinct().Count());
+
+        // The loser asserts no episode: a sidecar claiming the wrong episode is worse than none.
+        var loser = episodes.Single(e => !e.RelativePath.Contains("S01E01"));
+        Assert.Null(loser.EpisodeTitle);
+    }
+
+    [Fact]
+    public void Scene_proper_repack_pair_also_cannot_double_claim_a_slot()
+    {
+        var files = new[]
+        {
+            "/staging/X/Show.Name.S01E01.1080p.WEB.mkv",
+            "/staging/X/Show.Name.S01E01.PROPER.1080p.WEB.mkv",
+        };
+
+        var episodes = SeasonPackChildBuilder.Build(Pack("Show Name", 1), files);
+
+        Assert.Single(episodes.Where(e => e.RelativePath.Contains("S01E01.mkv")));
         Assert.Equal(2, episodes.Select(e => e.RelativePath).Distinct().Count());
     }
 

@@ -337,6 +337,54 @@ public class ReleaseNameParserTests
         Assert.Null(ReleaseNameParser.Parse("Some.Clip.720p.x264.DD5.1").Ordinal);
     }
 
+    // ==== EPISODE TITLE extraction: keep the name, drop the release metadata ====
+
+    [Theory]
+    [InlineData("001 - Wayside Christmas", "Wayside Christmas")]
+    [InlineData("002 - Bad News Bus", "Bad News Bus")]
+    [InlineData("Episode 3 - The End", "The End")]
+    [InlineData("Breaking.Bad.S05E14.Ozymandias.1080p.WEB-DL", "Ozymandias")]
+    [InlineData("Show.Name.S01E02.The.Big.One.720p.HDTV", "The Big One")]
+    [InlineData("Show.Name.1x04.Something.Clever.HDTV", "Something Clever")]
+    public void KeepsTheDescriptiveEpisodeName(string name, string expected)
+    {
+        Assert.Equal(expected, ReleaseNameParser.Parse(name).EpisodeTitle);
+    }
+
+    [Theory]
+    [InlineData("The.Office.US.S03E01.720p.HDTV.x264-GROUP")] // pure release metadata
+    [InlineData("Show.Name.S01E02.1080p.WEB.x264-GRP")]
+    [InlineData("Severance.S01E01.2160p.ATVP.WEB-DL.DDP5.1.HDR.H.265-FLUX")]
+    [InlineData("Wayside 001")]                                // ordinal at the end, nothing after
+    [InlineData("001")]                                        // bare number only
+    [InlineData("show.name.s01e05.720p.web")]
+    public void EmitsNoEpisodeNameWhenThereIsNone(string name)
+    {
+        // An honest "no title here" beats a confident wrong one: naively keeping the remainder would
+        // assert "720p HDTV x264 GROUP" as an episode title, in the file name AND in an NFO.
+        Assert.Null(ReleaseNameParser.Parse(name).EpisodeTitle);
+    }
+
+    [Fact]
+    public void StripsATrailingReleaseGroupButKeepsHyphenatedTitles()
+    {
+        Assert.Equal("The Return", ReleaseNameParser.Parse("Show.S01E01.The.Return-GRP").EpisodeTitle);
+
+        // A genuine multi-word name after a hyphen must SURVIVE — the group strip only takes an
+        // ALL-CAPS trailer, so "The Reckoning" is not mistaken for a release group. (The separator
+        // hyphen itself is normalised away by the shared title cleaner, which is cosmetic and
+        // pre-existing; what matters is that no words are destroyed.)
+        Assert.Equal(
+            "Part Two The Reckoning",
+            ReleaseNameParser.Parse("Show.S01E01.Part.Two.-.The.Reckoning").EpisodeTitle);
+    }
+
+    [Fact]
+    public void ARemainderThatMerelyRepeatsTheSeriesNameIsNotATitle()
+    {
+        Assert.Null(ReleaseNameParser.Parse("Wayside.S01E01.Wayside").EpisodeTitle);
+    }
+
     [Fact]
     public void ZeroAndOutOfRangeOrdinalsAreRejected()
     {

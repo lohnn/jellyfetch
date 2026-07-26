@@ -395,6 +395,26 @@ public sealed class TorrentDownloadHandler : IDownloadHandler, IDisposable
             var absoluteTarget = Path.Combine(stagingDirectory, episode.RelativePath);
             MoveWithinStaging(episode.SourceFile, absoluteTarget);
             finalFiles.Add(absoluteTarget);
+
+            // TWO CARRIERS, because they fail differently. The file name is the only thing that
+            // survives if the sidecar is lost (degrading to an ugly-but-complete episode name), and
+            // the sidecar is the only thing that produces a CLEAN title — Jellyfin's episode
+            // expressions capture nothing but series/season/episode, so a title can never be read
+            // from a file name. Written only when the release actually carried a name.
+            if (episode.EpisodeTitle is { Length: > 0 } title)
+            {
+                var nfoPath = Path.ChangeExtension(absoluteTarget, ".nfo");
+                var nfo = Media.EpisodeNfoBody.Build(
+                    title,
+                    episode.Metadata.SeriesName,
+                    episode.Metadata.SeasonNumber,
+                    episode.Metadata.EpisodeNumber);
+
+                if (TryWriteSidecar(nfoPath, nfo))
+                {
+                    finalFiles.Add(nfoPath);
+                }
+            }
         }
 
         // Post-download fan-out: give the dashboard one row per episode (parity with the web series
@@ -536,6 +556,31 @@ public sealed class TorrentDownloadHandler : IDownloadHandler, IDisposable
         {
             File.Copy(source, target, overwrite: true);
             File.Delete(source);
+        }
+    }
+
+    /// <summary>
+    /// Writes an episode sidecar next to its video. Best-effort: a sidecar is an enhancement, so a
+    /// write failure must never fail a completed multi-gigabyte transfer — the file name still
+    /// carries the name, which is exactly why there are two carriers.
+    /// </summary>
+    /// <param name="path">The .nfo path to write.</param>
+    /// <param name="body">The rendered NFO XML.</param>
+    /// <returns>True when the sidecar was written.</returns>
+    private static bool TryWriteSidecar(string path, string body)
+    {
+        try
+        {
+            File.WriteAllText(path, body);
+            return true;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 

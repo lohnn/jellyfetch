@@ -53,6 +53,19 @@ public readonly record struct ParsedRelease
     /// <summary>Gets the cleaned human title (series name for episodes, movie title for movies).</summary>
     public string Title { get; init; }
 
+    /// <summary>
+    /// Gets the EPISODE's own descriptive name — the text that follows the episode marker and
+    /// precedes the release-metadata block — or null when the name carries none.
+    ///
+    /// <para>Null is the common and correct answer for scene releases:
+    /// <c>The.Office.US.S03E01.720p.HDTV.x264-GRP</c> has no episode name, only quality tags, and
+    /// inventing one from that remainder ("720p HDTV x264 GRP") would be worse than admitting there
+    /// is none. But <c>Breaking.Bad.S05E14.Ozymandias.1080p.WEB-DL</c> genuinely does carry one, and
+    /// so does the CC convention <c>001 - Wayside Christmas</c>. Telling those apart is the job of
+    /// the same tag-boundary table used to clean series titles, which is why it lives here.</para>
+    /// </summary>
+    public string? EpisodeTitle { get; init; }
+
     /// <summary>Gets the release year, if one was found.</summary>
     public int? Year { get; init; }
 
@@ -166,6 +179,12 @@ public static class ReleaseNameParser
     // never be read as an ordinal, and the (?![\dp]) guard keeps resolutions ("720p") out.
     private static readonly Regex BareOrdinal = new(
         @"(?<![\w\d])(?<n>\d{1,3})(?![\dp])(?=[._ \-]|$)",
+        RegexOptions.Compiled);
+
+    // A trailing scene release-group suffix: "... - GRP" / "... -FLUX". Requires the trailing token to
+    // be all-caps or digits so an ordinary hyphenated title survives.
+    private static readonly Regex TrailingGroup = new(
+        @"^(?<head>.*\S)\s*-\s*(?<grp>[A-Z0-9]{2,})$",
         RegexOptions.Compiled);
 
     // A leading ordinal we can also strip off the display title ("001 - Foo" => "Foo").
@@ -282,7 +301,12 @@ public static class ReleaseNameParser
         //    Only a caller passing SeriesIntent.Declared may turn it into an episode number.
         var tagCut = FirstTagIndex(name);
         var fallbackTitle = CleanTitle(name, tagCut);
-        var ordinal = ExtractOrdinal(name, tagCut, out var ordinalSource);
+        var ordinal = ExtractOrdinal(name, tagCut, out var ordinalSource, out var ordinalEnd);
+
+        // The text after the ordinal is the episode's own name ("001 - Wayside Christmas" =>
+        // "Wayside Christmas"). Same extraction as the scene path, so a numbered file whose
+        // remainder is only quality tags correctly yields nothing.
+        var ordinalEpisodeTitle = ordinal.HasValue ? ExtractEpisodeTitle(name, ordinalEnd, string.Empty) : null;
 
         if (ordinal.HasValue)
         {
@@ -303,6 +327,7 @@ public static class ReleaseNameParser
             Episodes = Array.Empty<int>(),
             Ordinal = ordinal,
             OrdinalKind = ordinalSource,
+            EpisodeTitle = ordinalEpisodeTitle,
             Confidence = string.IsNullOrEmpty(fallbackTitle) ? 0.0 : 0.25,
             Source = rawName,
         };
@@ -318,10 +343,11 @@ public static class ReleaseNameParser
     /// <param name="tagIndex">Index of the first quality/tag token (search stops before it).</param>
     /// <param name="source">How the ordinal was found (episode vocabulary vs a bare number).</param>
     /// <returns>The ordinal, or null.</returns>
-    private static int? ExtractOrdinal(string name, int tagIndex, out OrdinalSource source)
+    private static int? ExtractOrdinal(string name, int tagIndex, out OrdinalSource source, out int endIndex)
     {
         var limit = tagIndex <= 0 || tagIndex > name.Length ? name.Length : tagIndex;
         var head = name[..limit];
+        endIndex = -1;
 
         source = OrdinalSource.EpisodeWord;
         var m = EpisodeWordOrdinal.Match(head);
@@ -336,6 +362,7 @@ public static class ReleaseNameParser
             && n >= 1
             && n <= 999)
         {
+            endIndex = m.Index + m.Length;
             return n;
         }
 
@@ -361,6 +388,7 @@ public static class ReleaseNameParser
 
         var title = CleanTitle(name, m.Index);
         var (year, _) = ExtractYear(name, title);
+        var episodeTitle = ExtractEpisodeTitle(name, m.Index + m.Length, title);
 
         double conf = 0.85;
         if (!string.IsNullOrEmpty(title)) conf += 0.1;
@@ -374,12 +402,74 @@ public static class ReleaseNameParser
         {
             Kind = ReleaseKind.Episode,
             Title = title,
+            EpisodeTitle = episodeTitle,
             Season = season,
             Episodes = episodes,
             Year = year,
             Confidence = conf,
             Source = name,
         };
+    }
+
+    /// <summary>
+    /// Extracts the descriptive remainder that follows an episode marker, or null when what follows
+    /// is release metadata (or nothing). Cuts at the first quality/tag token using the SAME table
+    /// that ends a series title, then discards results that are not plausibly a name.
+    /// </summary>
+    /// <param name="name">The extension-stripped release name.</param>
+    /// <param name="afterMarker">Index just past the episode/ordinal marker.</param>
+    /// <param name="seriesTitle">The series name, used to reject a remainder that merely repeats it.</param>
+    /// <returns>The episode's descriptive name, or null when there isn't one.</returns>
+    private static string? ExtractEpisodeTitle(string name, int afterMarker, string seriesTitle)
+    {
+        if (afterMarker < 0 || afterMarker >= name.Length)
+        {
+            return null;
+        }
+
+        var rest = name[afterMarker..];
+
+        // Stop at the release-metadata block. For a pure scene name this cut lands at index 0 and
+        // correctly yields nothing at all.
+        var candidate = CleanTitle(rest, FirstTagIndex(rest));
+        candidate = StripTrailingReleaseGroup(candidate);
+
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            return null;
+        }
+
+        // A remainder that is only digits/punctuation is a part number or stray marker, not a name.
+        if (!candidate.Any(char.IsLetter))
+        {
+            return null;
+        }
+
+        // "Wayside - 001 - Wayside" tells us nothing the folder doesn't already say.
+        if (!string.IsNullOrWhiteSpace(seriesTitle)
+            && string.Equals(candidate, seriesTitle, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return candidate;
+    }
+
+    /// <summary>
+    /// Removes a trailing scene release-group suffix ("-GRP", "-FLUX"). Best-effort and deliberately
+    /// conservative: only an ALL-CAPS/digit token after a hyphen qualifies, so a genuine hyphenated
+    /// episode name ("Part Two - The Return") is left alone.
+    /// </summary>
+    private static string StripTrailingReleaseGroup(string candidate)
+    {
+        var m = TrailingGroup.Match(candidate);
+        if (!m.Success)
+        {
+            return candidate;
+        }
+
+        var head = m.Groups["head"].Value.Trim();
+        return string.IsNullOrWhiteSpace(head) ? candidate : head;
     }
 
     // ---- helpers -----------------------------------------------------------
