@@ -25,9 +25,25 @@ public interface IMediaPlacer
     /// <param name="result">The completed download result (files still in staging).</param>
     /// <param name="stagingDirectory">The staging directory the files live under.</param>
     /// <param name="libraryId">The explicit placement-library id (from the submission), or null for category-driven Auto placement.</param>
+    /// <param name="declaredCategory">
+    /// The USER'S DECLARED category from the submission (<see cref="DownloadRequest.CategoryHint"/>,
+    /// normalized so <see cref="MediaCategory.Auto"/> ⇒ null = "no declaration"). When present it
+    /// OUTRANKS <c>result.Metadata.Category</c> — the backend's recomputed guess — for both library-root
+    /// selection and the fallback layout. This parameter is the fix for a real bug: the declaration used
+    /// to be write-only (assigned onto the job and never read), so
+    /// <c>POST /Jellyfetch/Downloads {"Category":"Series"}</c> was inert. Rationale: an ordinal-only file
+    /// name ("001 - Foo.mp4") is irreducibly ambiguous between "episode N of a series" and "item N of a
+    /// box set", and no filename evidence resolves it — so the user's declaration selects the KIND while
+    /// the backend's parser supplies the NUMBER. Null ⇒ behave exactly as before (metadata-driven).
+    /// </param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The final absolute paths of the placed files.</returns>
-    Task<PlacementResult> PlaceAsync(DownloadResult result, string stagingDirectory, string? libraryId, CancellationToken cancellationToken);
+    Task<PlacementResult> PlaceAsync(
+        DownloadResult result,
+        string stagingDirectory,
+        string? libraryId,
+        MediaCategory? declaredCategory,
+        CancellationToken cancellationToken);
 }
 
 /// <summary>Result of a placement operation.</summary>

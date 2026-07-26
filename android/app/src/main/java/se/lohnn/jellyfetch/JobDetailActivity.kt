@@ -68,6 +68,12 @@ class JobDetailActivity : ComponentActivity() {
                     onBack = { finish() },
                     onCopyError = { message -> copyErrorToClipboard(context, message) },
                     onFixMetadata = { item -> correcting = item },
+                    // Ambiguity resolution is JOB-keyed and entirely server-side: one
+                    // call re-files every item the job produced, so there is nothing
+                    // for the Activity to enumerate or sequence.
+                    onResolveAmbiguity = { target -> vm.resolveAmbiguity(target) },
+                    onConfirmCategoryGuess = { vm.confirmCategoryGuess() },
+                    onDismissResolutionMessage = { vm.clearResolutionMessage() },
                 )
 
                 correcting?.let { item ->

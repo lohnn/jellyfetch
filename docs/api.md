@@ -89,7 +89,9 @@ is sufficient on its own. Unauthenticated → `401`; non-elevated user token →
 | `StatusText` | string \| null | Short human status line (`"fetching metadata"`, `"3/8 items finished"`). |
 | `ErrorMessage` | string \| null | Set when `State == "Failed"` (on group parents: summary like `"2 of 8 items failed"`). |
 | `FinalPaths` | string[] | Absolute library paths after completion. |
-| `Category` | string \| null | **Resolved** media category: `"Movie"`, `"Series"`, or `"Other"`. **Additive/optional — always tolerate `null`/absent.** Null until the backend classifies the item (queued/resolving/downloading jobs, torrents that don't classify, and jobs from before this field existed). Populated at completion from the backend's resolution. The internal `"Auto"` placeholder is **never** emitted here — an unclassified job is `null`, not `"Auto"`. Distinct from the request `Category` hint (which *does* accept `"Auto"`, see submit endpoint). When null, a client may fall back to inferring from `SeriesName`/`EpisodeNumber` (series ⇒ `SeriesName` set; movie ⇒ both null). |
+| `Category` | string \| null | **Resolved / EFFECTIVE** media category: `"Movie"`, `"Series"`, or `"Other"` — what the item was actually placed as. **Additive/optional — always tolerate `null`/absent.** Null until the backend classifies the item (queued/resolving/downloading jobs, torrents that don't classify, and jobs from before this field existed). Populated at completion from the backend's resolution. The internal `"Auto"` placeholder is **never** emitted here — an unclassified job is `null`, not `"Auto"`. When null, a client may fall back to inferring from `SeriesName`/`EpisodeNumber` (series ⇒ `SeriesName` set; movie ⇒ both null). |
+| `DeclaredCategory` | string \| null | The user's **original declaration** at submit: `"Movie"`, `"Series"`, or `"Other"`, or `null` when the user submitted with `"Auto"` (no declaration — the common case). **Additive/optional.** Lets a client tell **declaration** from **guess**: if `DeclaredCategory == Category` the user's declaration was honored; if `DeclaredCategory` is `null` but `Category` is set, the category was auto-detected; if they differ, a backend re-classified against the declaration. Inherited by fan-out children. This is the wire-level answer to "did the user say Series, or did we guess Series?" |
+| `CategoryAmbiguity` | object \| null | The **"we guessed and we're not confident" marker**, with the evidence behind it — see **[Classification ambiguity](#classification-ambiguity-we-guessed-confirm)** below. **Absent/null in the common case** (tolerate that, render nothing). Present only on a `Completed` job whose `Category` was auto-detected on thin evidence. **Its non-null presence IS the "ambiguous" boolean** — there is deliberately no companion flag, and it is not derivable from the category fields. INVARIANT: when present, `DeclaredCategory` is `null` (a user declaration is never presented back as uncertain). The item is **placed anyway** (on the guess) — this marks it, it does not hold it. |
 | `SeriesName` | string \| null | Series name for episode jobs (e.g. `"Abbormästarna"`). Null when not a known episode. Populated at completion from the backend's `--nfo` probe. |
 | `SeasonNumber` | number \| null | Season number when known. **SVT quirk:** for SVT content this carries the **YEAR** (e.g. `2024`) — that's how SVT dates its shows; render it verbatim, do not treat as a 1-based season. |
 | `EpisodeNumber` | number \| null | Episode number within the season (e.g. `2`). Null when unknown. |
@@ -132,10 +134,17 @@ Body (`Content-Type: application/json`):
 ```
 
 - `Url` (required): `http(s)://...` or `magnet:?...`.
-- `Category` (optional): `"Auto"` (default) | `"Series"` | `"Movie"` | `"Other"` — case-insensitive
-  user **hint**; backends may refine it during resolve. Note this **request** hint accepts `"Auto"`,
-  whereas the **resolved** `Category` on the returned Job never does (it is `null` until classified,
-  then one of `"Movie"`/`"Series"`/`"Other"` — see the Job field table above).
+- `Category` (optional): `"Auto"` (default) | `"Series"` | `"Movie"` | `"Other"` — case-insensitive.
+  A non-`Auto` value is a **DECLARATION, not a hint**: it outranks every automatic classification for
+  both the library root and the layout, and it suppresses the `CategoryAmbiguity` marker (a user who
+  declared a category is never told we were unsure). `"Auto"` — or omitting the field entirely, or
+  sending `null`/empty — means *no declaration*: the backend classifies freely and may flag a
+  low-confidence guess. An unrecognised value is a `400`, never silently ignored.
+  Note this **request** field accepts `"Auto"`, whereas the **resolved** `Category` on the returned Job
+  never does (it is `null` until classified, then one of `"Movie"`/`"Series"`/`"Other"` — see the Job
+  field table above). This is the **pre-download manual override**; the **post-download** override is
+  [`Reclassify`](#resolving-an-ambiguity-live), which works on any completed job whether or not it was
+  ever flagged.
 - `LibraryId` (optional, **[LIVE]** — honored by placement): explicit placement target, the
   `Id` from `GET /Jellyfetch/Libraries`. When set it supersedes category-driven root selection. See
   **[Library-driven placement (v2 contract)](#library-driven-placement-v2-contract--contract-owner-publication-phased)**
@@ -207,6 +216,131 @@ failed/cancelled children. No body.
 Removes a **terminal** job from history (group parents remove children too). Never deletes
 downloaded media files.
 `204` on success · `404` unknown · `409` still active (cancel first).
+
+## Classification ambiguity ("we guessed — confirm?")
+
+When a submission is `Auto` (no `DeclaredCategory`) and a backend cannot **prove** the media kind from
+the payload — the classic case is a torrent of bare-ordinal files (`001 - Foo.mp4`, `002 - Foo.mp4`),
+where "episodes of a series" and "items of a numbered box set" are genuinely indistinguishable — the
+plugin does **not** ask the user a yes/no question up front and it does **not** hold the download.
+
+### Decision: PLACE, then flag (never HOLD)
+
+An ambiguous item is **placed immediately** on the backend's best guess and **marked** with a
+`CategoryAmbiguity` object; the user settles it *after the fact*, in place, with one call. Rationale
+(the trade only became correct once re-filing was made non-destructive):
+
+- **A hold would risk the payload.** Staging is purged on job failure/cancel, and a torrent is
+  expensive-to-impossible to re-acquire (seeders vanish; an archival release may have had one). A
+  "hold pending decision" that can expire/fail/clean-up would **destroy a completed multi-GB transfer**
+  on an unanswered prompt. That asymmetry is specific to torrents.
+- **Being wrong is now cheap.** Correction re-ingests safely (see ConvertType / ChangeLibrary:
+  `SafeFileMove` + disk-seeded episode numbering, `409 Superseded`, by-PATH rebind — W-066). Act-then-
+  correct strictly dominates wait-then-act.
+- **A held job is invisible.** A placed-but-flagged item appears in the library and is correctable in
+  place; a held one lives only in a dashboard the user may never open → "held" realistically means
+  "forgotten forever", which is worse than a correctable misfile.
+
+So there is **no new job state and no "held" status**. Ambiguity is a property of a **`Completed`**
+job. `State` stays `Completed`; the item is on disk and scanned.
+
+### The `CategoryAmbiguity` object (on the Job)
+
+Present only when the guess was low-confidence (else the field is **absent/null**). Its **presence is
+the boolean** — there is no separate flag, and it is deliberately not derivable from the category
+fields ("no declaration + a category" is true of *every* automatic classification, including confident
+ones). INVARIANT: when present, `DeclaredCategory` is `null`.
+
+```json
+{
+  "Reason": "OrdinalNumbering",
+  "Summary": "3 similarly-named video files numbered 001–003, ~700 MB each, in one folder — episodes of a series, or a numbered box set?",
+  "Evidence": ["001 - Wayside.mp4", "002 - Wayside.mp4", "003 - Wayside.mp4"],
+  "Alternatives": ["Movie"],
+  "Confidence": 0.55
+}
+```
+
+| Field | Type | Notes |
+|---|---|---|
+| `Reason` | string | Machine-readable: `"OrdinalNumbering"`, `"MultipleSimilarFiles"`, `"NoSeriesEvidence"`, `"Unknown"`. **Tolerate unknown values** (future-additive) and fall back to `Summary`. Use for an icon at most, never as the only explanation. |
+| `Summary` | string | **ONE complete human sentence, phrased as the question the user must answer.** Rendered **verbatim** — never a token/fragment. Authored by the backend that guessed; the app keeps no classification vocabulary of its own. Always non-empty when the object is present. |
+| `Evidence` | string[] | Short concrete observed facts (usually the file names), rendered verbatim as bullets under `Summary`. At most 8 entries (server-truncated). May be empty. |
+| `Alternatives` | string[] | The other plausible categories, best-first, **excluding** the chosen one — what a one-tap fix should offer. For an ordinal pack placed as `Series`, `["Movie"]`. May be empty (then offer all). |
+| `Confidence` | number \| null | Backend's 0..1 score. **DIAGNOSTIC ONLY — do not display.** Kept so a parser's score isn't discarded at the stage boundary (enables later threshold tuning). |
+
+**Client affordance:** show a "we guessed — confirm?" prompt exactly when `CategoryAmbiguity != null`.
+Render `Summary` verbatim + `Evidence` bullets; offer `Alternatives` (or all categories) as the fix,
+plus a "keep it" confirm. Do **not** invent your own wording for the question.
+
+### Resolving an ambiguity **[LIVE]**
+
+Two endpoints, both clear `CategoryAmbiguity`, both require an elevated token. Both are **job-scoped,
+not item-scoped** — see the box below for why that matters.
+
+- `POST /Jellyfetch/Downloads/{id}/ConfirmCategory` — **the guess was right.** No body. Clears the
+  marker and promotes the guessed `Category` to `DeclaredCategory` (confirming *is* declaring, so a
+  later `Retry` re-downloads with the right declaration instead of repeating the coin-flip). Moves no
+  files. **Idempotent** — confirming an already-confirmed or never-ambiguous job is a successful no-op.
+  `200` with the updated Job · `404` unknown job.
+- `POST /Jellyfetch/Downloads/{id}/Reclassify` — **the guess was wrong.** Body:
+
+  ```json
+  { "Category": "Series", "LibraryId": "<optional>",
+    "SeriesName": "<optional>", "Season": 1, "Episode": 1 }
+  ```
+
+  | Field | Type | Notes |
+  |---|---|---|
+  | `Category` | string | **Required.** `"Series"` \| `"Movie"` \| `"Other"`. `"Auto"` is rejected — it means *no declaration*, and re-filing is itself a declaration. |
+  | `LibraryId` | string? | Optional explicit destination library (`Id` from `GET /Jellyfetch/Libraries`); supersedes category-driven root selection, exactly as at submit time. "Wrong library" is the sibling mistake of "wrong kind", and fixing both in one move beats re-file-then-ChangeLibrary (two rescans, two chances to fail). |
+  | `SeriesName` | string? | Optional explicit series to file under; beats every derived guess. Only meaningful for `"Series"`. |
+  | `Season` | int? | Optional explicit season (defaults to 1 for a series). |
+  | `Episode` | int? | Optional explicit episode number of the **first** file; later files number upward from it. Omit to let file-name ordinals — then the next free slot on disk — decide. |
+
+  Returns the **same `ConvertTypeResultDto`** as `ConvertType` (`Status: "RescanPending"`, `MovedPaths`,
+  `ItemDirectory`, `Title`, `Warning`), so clients **reuse their existing by-PATH poll-rebind flow
+  unchanged**: poll `GET /Jellyfetch/Metadata/Items/ByPath?path={ItemDirectory}` until `200`. On success
+  the job's `Category`, `DeclaredCategory` and `FinalPaths` are updated and the marker is cleared.
+  `202 Accepted` · `400` rejected (bad category / no-op / collision) · `403` permission · `404` unknown
+  job · `409` stale — the job's recorded files are gone, something already moved them.
+
+> **Why job-scoped and not item-scoped.** One ambiguous download can become **N library items** (a
+> 3-episode pack mis-filed as 3 standalone movies — the reported bug). Correcting that with N
+> item-level `ConvertType` calls means N round-trips, N rescans, N independently-failable steps, and a
+> client loop that can strand the library half-converted. `Reclassify` instead drives **one validated
+> plan** off the job's own produced-file list (its `FinalPaths` plus every child's): all files are laid
+> out together — so episode numbering comes out `E01`/`E02`/`E03` — every stale library entry is
+> dropped, and **one** scoped rescan runs. The plan is validated *before a single byte moves*, so a
+> rejection has moved nothing. Clients never pivot job→item and never loop.
+
+The item-level `POST /Jellyfetch/Metadata/Items/{itemId}/ConvertType` / `.../ChangeLibrary` remain
+unchanged and are still the right tool for the **browse-the-library** correction page. For anything
+reached from a **job row**, use `Reclassify`.
+
+**`Reclassify` is also the post-download manual override.** It does not require the job to be flagged:
+"I know better, file this as a Movie" on a confidently-classified job is the same call. The pre-download
+override is the `Category` field on submit. Both write `DeclaredCategory`, so the two overrides and the
+ambiguity resolution all converge on one concept — *the user has declared the kind* — rather than
+three parallel mechanisms.
+
+### Backend contract (`DownloadResult.Ambiguity`)
+
+Backends emit ambiguity into `DownloadResult.Ambiguity` (`ClassificationAmbiguity`) at completion — the
+same shape as the DTO above (enum `AmbiguityReason` + `Summary` + `Evidence[]` + `Alternatives[]` +
+`Confidence`). Rules the core enforces so backends don't have to:
+
+- **Placement is never blocked/deferred** by ambiguity — the item is filed on the guess and marked.
+- **The declaration invariant is enforced in the core:** if the user declared a category
+  (`DeclaredCategory != null`), the core **drops** any backend ambiguity — a declared item is never
+  presented back as uncertain. So a backend may set `Ambiguity` unconditionally on thin evidence.
+- **Fan-out:** for a post-download season-pack fan-out, attach ambiguity to the **group parent only**
+  (it describes ONE placement decision, resolved by ONE re-file of the whole set) — children don't each
+  nag about the same guess.
+- **Confidence "Strength" mapping:** the backend's `Confident | Ambiguous | None` maps to **presence**:
+  emit `Ambiguity` **only** for `Ambiguous`; `Confident`/`None` ⇒ leave it null. There is no `Strength`
+  field on the wire — null-vs-present carries it. `Evidence` is **free-text strings** rendered verbatim
+  (not structured key/value) — the deliberate choice, so the app displays the backend's words as-is.
 
 ## Metadata correction
 
@@ -440,30 +574,93 @@ has its own endpoint.
 > synchronously.
 
 > **On `"Other"`.** Jellyfin has **no literal "Other"/unknown item type** (the type is the CLR
-> subclass). In JellyFetch, "Other" is a **placement** concept — it selects the **fallback library
-> root** (`FallbackLibraryPath`, falling back to the movie root when that's empty — the same precedence
-> the downloader uses for unclassifiable content). "Convert to Other" therefore **relocates** the item
-> into that fallback library and rescans. What Jellyfin re-types it as then depends on **what kind of
-> library the fallback path belongs to** (the user's own Jellyfin config — e.g. a "Home Videos"
-> library) — JellyFetch only moves it there.
+> subclass). In JellyFetch, "Other" is a **placement** concept. Under library-driven placement the root
+> is resolved from the user's **own Jellyfin libraries** (there is no `FallbackLibraryPath` config key
+> any more): `Series` → the first `tvshows` library, `Movie` **and** `Other` → the first `movies`
+> library, in Jellyfin's own ordering. So "convert to Other" relocates the item using the titled
+> movie-shaped layout into the movies library, and what Jellyfin re-types it as depends on that
+> library's own type — JellyFetch only moves it there. (To place into a *specific* library, use
+> `ChangeLibrary` with an explicit `LibraryId` instead.)
 
 Body:
 
 ```json
-{ "TargetType": "Other" }
+{ "TargetType": "Series", "SeriesName": "Wayside", "Season": 1, "Episode": 3 }
 ```
 
-- `TargetType` (required): `"Movie"`, `"Series"`, or `"Other"` (case-insensitive) — the type to convert **to**.
+- `TargetType` (**required**): `"Movie"`, `"Series"`, or `"Other"` (case-insensitive) — the type to convert **to**.
+- `SeriesName` (optional, `TargetType: "Series"` only): the target **series** name. **Strongly
+  recommended** when converting a mis-detected episode, and it is how several episodes are gathered into
+  ONE series — convert each with the same `SeriesName`. Without it the server derives the series identity
+  from evidence (see below).
+- `Season` (optional, `>= 0`): the season number. Null ⇒ parsed from the file name when it says so, else `1`.
+- `Episode` (optional, `>= 0`): the episode number for the first file (further files continue
+  sequentially). Null ⇒ parsed from the file name, else the next free slot in the destination season
+  folder. A negative `Season`/`Episode` is rejected `400`.
 
 Destination root & layout produced:
 
-- **→ Movie**: `{MovieRoot}/{Title (Year)}/{Title (Year)}{ext}` + a `<movie>` NFO. Multiple source files
-  (a mis-typed multi-file series) land in the same movie folder (`… - part2`, …).
-- **→ Series**: `{SeriesRoot}/{Title}/Season 01/{Title} - S01Exx{ext}` + a `tvshow.nfo`. A single source
-  file becomes a one-episode series; multiple files map to sequential `S01E01…` episodes.
-- **→ Other**: `{FallbackRoot or MovieRoot}/{Title (Year)}/{Title (Year)}{ext}` + a `<movie>` NFO — the
-  same titled layout as Movie, only the **root** differs (fallback library). The fallback library's own
-  type decides what it becomes on rescan.
+- **→ Movie**: `{movies library}/{Title (Year)}/{Title (Year)}{ext}` + a `<movie>` NFO. Multiple source
+  files (a mis-typed multi-file series) land in the same movie folder (`… - part2`, …).
+- **→ Series**: `{tvshows library}/{SeriesName}/Season NN/SxxEyy - {episode name}{ext}` + a
+  `tvshow.nfo`, plus a per-episode `SxxEyy - {episode name}.nfo` carrying `<title>`/`<showtitle>`.
+  The **episode name is preserved** from the source file name (`001 - Wayside Story 1.mkv` ⇒
+  `S01E01 - Wayside Story 1.mkv`); when the source states no name, the file is just `SxxEyy{ext}` with
+  no sidecar. See **[Why the episode name is in the file name](#why-the-episode-name-is-in-the-file-name)**.
+- **→ Other**: `{movies library}/{Title (Year)}/{Title (Year)}{ext}` + a `<movie>` NFO — the same titled
+  layout as Movie, only the intent differs; the destination library's own type decides what it becomes
+  on rescan.
+
+> **How the series name and episode number are chosen (and why it is not just a counter).** Both used to
+> be derived in ways that could **destroy files**, so the rules are now explicit and non-destructive:
+>
+> - **Series name** — authority order: your `SeriesName` → the item's own name when the item already IS a
+>   Series (a cross-library move of a real show) → the name of the **grouping folder** the files sit in,
+>   but only under evidence that the folder groups episodes (it is not the library root, it is not merely
+>   the item's own titled folder, it holds several video files, **and** the item's file name carries an
+>   episode ordinal) → otherwise the item's own name. So `<Movies>/Wayside/001 - Foo.mp4` converts into a
+>   series called **"Wayside"**, while `<Movies>/Action/Die Hard.mkv` converts into **"Die Hard"**, not
+>   "Action". Where there is no evidence, the item's own title is used — for an episode that yields a
+>   one-episode series named after that episode, which is exactly what `SeriesName` exists to prevent.
+> - **Episode number** — authority order: your `Season`/`Episode` → a real ordinal parsed from the source
+>   file name (`S01E03`, `1x03`, or an ordinal-prefixed name like `003 - Title.mp4`) → the **next free
+>   slot** in the destination season folder, read off disk. It is **never** a per-call loop index: that
+>   made every single-item conversion restart at `S01E01` and target the previous conversion's exact
+>   path, which (combined with a move that fell back to an overwriting copy) **destroyed the previously
+>   converted episode**. Converting N episodes one at a time now yields `E01…EN`, all intact.
+> - An **existing `tvshow.nfo` is never rewritten** — a series sidecar is a write-if-absent artifact, so
+>   converting a second episode into an existing series cannot rename that series to the episode's title.
+> - A genuine collision (a *different* file already claiming the computed **episode number**) **fails with
+>   `400` and moves nothing at all** — the whole move plan is validated before the first byte moves. Nothing is ever
+>   silently overwritten, and nothing is silently renamed to `… (1)` either (Jellyfin would ingest that as
+>   a bogus alternate version).
+
+#### Why the episode name is in the file name
+
+Measured against a live Jellyfin 10.11.11 with **every metadata provider disabled** (the only way to
+see what our own on-disk output actually carries):
+
+| What Jellyfin reads | Where it comes from |
+|---|---|
+| Series | the **folder** — never the file name. A file called `S01E01 - Foo.mkv` with no series name at all resolves into the correct series. |
+| Season / Episode | the **file name** (`SxxEyy`, `1x02`, …). |
+| Episode **title** | **only an NFO.** Jellyfin has no file-name notion of an episode title: the named capture groups across its entire episode-expression list are `seriesname`, `seasonnumber`, `epnumber`, `endingepnumber` — there is no title group, and trailing text is discarded. |
+
+With no sidecar and no provider match, an episode's displayed name is the **whole file-name stem**,
+verbatim. That is why both carriers are written, and why neither is redundant:
+
+- The **sidecar** is the only thing that yields a clean title (`"Wayside Story 1"`).
+- The **file name** is the only thing that survives sidecar loss — and it degrades to
+  `"S01E01 - Wayside Story 1"`, which is ugly but **complete**. The previous
+  `{SeriesName} - SxxEyy` layout degraded to `"Wayside Converted - S01E01"`, with the user's own
+  descriptive name gone from disk entirely.
+
+The series name is deliberately **not** repeated in the file name: Jellyfin takes it from the folder,
+so repeating it only lengthens the stem that gets displayed when no sidecar survives.
+
+> **Consequence for a same-type library move:** an already-conventionally-named
+> `The Show - S02E05.mkv` is re-filed as `S02E05.mkv`. Numbering and series resolution are unaffected
+> (the series is the folder, which moves with it), but the file name does change.
 
 `202 Accepted` with a **rescan-pending** result:
 
@@ -490,6 +687,7 @@ Destination root & layout produced:
 | `ItemDirectory` | string \| null | The absolute item folder the files were moved into (`{root}/{Title (Year)}` etc.). The **most stable rebind key** — the new item's own path is at/under this. |
 | `Title` | string \| null | Best-known pre-move title (fallback poll seed only; may drift after rescan). |
 | `Message` | string \| null | Human-readable next step (poll `ByPath`). |
+| `Warning` | string \| null | **Non-fatal** post-move note — the convert itself succeeded (files moved, rescan triggered); this only says the emptied **source** folder could not be removed (e.g. the Jellyfin service user lacks write permission on it), so a ghost empty item may linger. **Additive/optional.** Surface it as a warning, never as an error. Null when cleanup was clean. |
 
 **Client flow (honest — reliable by-PATH rebind):** after `202`, the conversion is correct
 **server-side** (Jellyfin moves the files, rescans, and re-types the item). The rescan is
@@ -505,13 +703,13 @@ Destination root & layout produced:
 
 Error responses:
 
-- `400` — rejected conversion with `{ "Error": "..." }`: unknown `TargetType`; item is already that
-  type; item is neither a Movie nor a Series (e.g. an Episode — correct its parent instead); the target
-  library path isn't configured; no video files could be located on disk; **or (for `"Other"`) the
-  fallback library isn't configured as a distinct root** — i.e. converting to Other would re-file the
-  item into the same library it's already in (a misleading no-op). The message tells the user to set
-  `FallbackLibraryPath` to a **distinct** library (e.g. a Home Videos library) first. JellyFetch does
-  **not** silently perform the no-op move.
+- `400` — rejected conversion with `{ "Error": "..." }`: unknown `TargetType`; a negative
+  `Season`/`Episode`; item is already that type; item is neither a Movie nor a Series (e.g. an Episode —
+  correct its parent instead); no Jellyfin library of the needed type exists; no video files could be
+  located on disk; the item already lives **under** the destination root (a misleading no-op — JellyFetch
+  does not silently perform it, pick a distinct library); **or a target-file COLLISION** — a different
+  file already occupies the computed episode/movie path. The collision message names the exact path and
+  states that nothing was moved; retry with an explicit `Season`/`Episode` (or a different `SeriesName`).
 - `403` — the target library root isn't writable by the Jellyfin service user; the `Error` carries the
   exact `chown`/`chmod` fix. **No files are moved in this case** (write pre-flight fails first).
 - `404` — the `itemId` is unknown.
@@ -527,6 +725,13 @@ curl example:
 curl -X POST -H 'X-Emby-Token: KEY' -H 'Content-Type: application/json' \
      -d '{"TargetType":"Other"}' \
      'http://server:8096/Jellyfetch/Metadata/Items/a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4/ConvertType'
+
+# Gather three mis-detected episodes into ONE series (same SeriesName, explicit numbering):
+for i in 1 2 3; do
+  curl -X POST -H 'X-Emby-Token: KEY' -H 'Content-Type: application/json' \
+       -d "{\"TargetType\":\"Series\",\"SeriesName\":\"Wayside\",\"Season\":1,\"Episode\":$i}" \
+       "http://server:8096/Jellyfetch/Metadata/Items/${ITEM_IDS[$i]}/ConvertType"
+done
 ```
 
 ## Library-driven placement (v2 contract — CONTRACT-OWNER PUBLICATION, phased)
@@ -610,12 +815,44 @@ Coexistence rules with the existing `Category` hint — **explicit and frozen**:
 
 - **No `LibraryId` (or empty) + `Category: "Auto"`** → today's behavior, unchanged: backends classify,
   and Auto places into the **first** `movies`/`tvshows` library matching the classified category.
-- **No `LibraryId` + explicit `Category`** → unchanged: the category hint steers classification/placement.
+- **No `LibraryId` + explicit `Category`** → the value is a **DECLARATION** and it outranks every
+  automatic classification: it reaches the backend on `DownloadItem.Category`, and it is passed to
+  placement where it decides both the library **root** and the **fallback layout**. Sending
+  `"Series"` is the supported way to say "this numbered payload is a series, not a pile of movies".
 - **Explicit `LibraryId`** → the chosen library **supersedes** category-driven root selection: the
   file is placed into that library's `PrimaryLocation`, regardless of `Category`. `Category` (if also
-  sent) still rides along as a **layout/classification hint** for the backend's naming (e.g. episode
-  vs movie folder shape) but no longer picks the *root*. Sending `LibraryId` for a non-placeable /
-  unknown library is rejected `400 { "Error": "..." }`.
+  sent) still rides along as the layout/naming declaration the backend reads, but no longer picks the
+  *root*. Note `LibraryId` selects only the ROOT while the LAYOUT keys off the category, so an explicit
+  library **cannot** fix a series-vs-movie layout problem and is not a substitute for `Category`.
+  Sending `LibraryId` for a non-placeable / unknown library is rejected `400 { "Error": "..." }`.
+
+> **How the `Category` declaration is honored (the seam, end to end).** This block previously claimed
+> the hint "steers classification/placement"; that was **false in code** — `DownloadItem.Category` was
+> assigned by both backends and read by nobody, `IMediaPlacer.PlaceAsync` had no category parameter, and
+> the manager overwrote the job's category with the backend's recomputed guess. A submitted
+> `{"Category":"Series"}` was **inert**. It is now wired, in three links:
+>
+> 1. `SubmitDownloadRequest.Category` → `DownloadRequest.CategoryHint` → **the core stamps it onto every
+>    resolved `DownloadItem.Category`** (in `DownloadJobManager`, right after `ResolveAsync`, whenever it
+>    is not `"Auto"`). Backends therefore *receive* the declaration in `ExecuteAsync` by contract, not by
+>    each backend remembering to copy it — and a declaration overrides a backend's own resolve-time
+>    classification. It is persisted with the item, so it survives retry and server restart.
+> 2. `IMediaPlacer.PlaceAsync(result, stagingDirectory, libraryId, declaredCategory, ct)` — the
+>    declaration **outranks `result.Metadata.Category`** for library-root selection and for the placer's
+>    fallback layout. (Pre-laid-out backend trees are still moved verbatim; the declaration decides which
+>    root they are moved under.)
+> 3. The job's `Category` is the **effective** category (`declaration else detection`), matching what the
+>    placer actually did, while `DeclaredCategory` preserves what the user asked for — so a client can
+>    always tell "declared and honored" (`DeclaredCategory == Category`) from "auto-detected"
+>    (`DeclaredCategory == null`, `Category` set).
+>
+> **Why a declaration and not a better parser:** an ordinal-only file name (`001 - Foo.mp4`) is
+> irreducibly ambiguous between "episode N of a series" and "item N of a numbered box set", and no
+> filename evidence resolves it. So the declaration selects the **kind** and the backend's parser
+> supplies the **number**. A guess gated by a declaration is safe; the same guess ungated would newly
+> mis-file numbered movie box sets as series — which is why ordinal-only names are treated as episodes
+> **only** when a `"Series"` declaration is present. Wire truth: `Download/DownloadModels.cs`,
+> `Download/IMediaPlacer.cs`, `Jobs/DownloadJobManager.cs`, `tests/DeclaredCategorySeamTests.cs`.
 
 **Now LIVE:** the field is honored by placement. `android-share` ships the dropdown and sends
 `LibraryId`; the server resolves it to the chosen library's root. Fan-out children inherit the

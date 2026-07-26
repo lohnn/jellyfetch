@@ -104,6 +104,64 @@ mid-flight). Wire truth: `DownloadModels.cs` (`DownloadChild`, `DownloadResult.C
 1. **REST API** — `docs/api.md` (consumed by `android-share`). Wire truth: `Api/DownloadsController.cs` + `Api/JobDto.cs`.
 2. **`IDownloadHandler`** — `src/Jellyfetch.Plugin/Download/IDownloadHandler.cs` + `DownloadModels.cs`
    (implemented by `media-downloader` and `torrent-engine`).
+3. **The declared-category seam** — `DownloadRequest.CategoryHint` is a user **DECLARATION**, not a
+   suggestion, and it outranks every automatic classification. Three links, all in the core:
+   (a) after `ResolveAsync` the manager **stamps** it onto every resolved `DownloadItem.Category` when it
+   is not `Auto`, so backends receive it by contract rather than by each backend remembering to copy it —
+   and handlers are expected to **read** it in `ExecuteAsync`; (b) it is passed to
+   `IMediaPlacer.PlaceAsync(result, staging, libraryId, declaredCategory, ct)` where it outranks
+   `result.Metadata.Category` for the library root *and* the fallback layout; (c) `job.Category` is the
+   **effective** category (`declaration else detection`) while `job.DeclaredCategory` preserves what the
+   user asked for. Rationale: an ordinal-only file name is irreducibly ambiguous between "episode N of a
+   series" and "item N of a box set", so the declaration selects the **kind** and the backend's parser
+   supplies the **number** — a guess gated by a declaration is safe, the same guess ungated mis-files box
+   sets. Wire truth: `Download/DownloadModels.cs`, `Download/IMediaPlacer.cs`, `Jobs/DownloadJobManager.cs`,
+    `tests/DeclaredCategorySeamTests.cs`. (Before this, `DownloadItem.Category` was **write-only** and a
+    submitted `{"Category":"Series"}` was inert.)
+4. **The classification-ambiguity contract** — how a LOW-CONFIDENCE automatic classification is
+   represented and resolved. `docs/api.md` ("Classification ambiguity") is the detail; the rules a
+   backend or client must not re-derive:
+   - **PLACE, never HOLD.** An ambiguous item is filed immediately on the guess and **marked**. There is
+     no held/limbo job state. Holding a completed multi-GB payload creates a state with no natural
+     expiry, and it is merely "require a declaration" deferred to the worst moment. This trade is only
+     correct *because* re-filing is now non-destructive (`SafeFileMove` + disk-seeded episode numbers) —
+     the conservatism that once justified refusing to guess died with the data-loss bug.
+   - **`DownloadResult.Ambiguity` → `job.CategoryAmbiguity` → `JobDto.CategoryAmbiguity`** (nullable
+     object: `Reason`/`Summary`/`Evidence[]`/`Alternatives[]`/`Confidence?`). Its **presence IS the
+     "ambiguous" boolean** — no companion flag, and deliberately **not derivable** from the category
+     fields: "no declaration + a category" is true of *every* automatic classification including the
+     confident ones, so deriving it would mark everything and the marker would become wallpaper.
+   - **Two invariants the CORE enforces** (so backends needn't): a non-null `DeclaredCategory` **drops**
+     any backend ambiguity (a declaration is never presented back as uncertain — so a backend may set
+     `Ambiguity` unconditionally on thin evidence); and for post-download fan-out the marker attaches to
+     the **group parent only**. `Summary` must be one renderable human sentence — a blank one is dropped,
+     `Evidence` is truncated to 8, `Auto` is stripped from `Alternatives`.
+   - **Resolution is JOB-scoped, not item-scoped**: `POST /Jellyfetch/Downloads/{id}/Reclassify`
+     (202, returns the *same* `ConvertTypeResultDto` as `ConvertType`, so clients reuse their by-PATH
+     poll-rebind unchanged) and `POST /Jellyfetch/Downloads/{id}/ConfirmCategory` (200, idempotent, moves
+     no files). One download can become N library items, so keying the correction on the **operation**
+     rather than the artifacts makes it ONE validated plan — episode numbering comes out E01/E02/E03 and
+     a rejection has moved nothing. `Reclassify` is also the post-download **manual override** and works
+     on any completed job, flagged or not. Wire truth: `Api/DownloadsController.cs`,
+     `Api/JobDto.cs` (`CategoryAmbiguityDto`), `Api/LibraryMetadataService.cs` (`ReclassifyJobAsync`),
+     `Jobs/DownloadJobManager.cs` (`NormalizeAmbiguity`/`ApplyReclassification`/`ConfirmCategory`),
+     `tests/ClassificationAmbiguityTests.cs`.
+
+### Never overwrite: `Download/SafeFileMove.cs`
+
+**Every** path that moves a file into a library goes through `SafeFileMove.Move(source, target, policy)`
+— the download placer and the library re-ingest/type-conversion layout alike. Policies are `Fail`,
+`UniqueSuffix`, `SkipIfExists`; there is deliberately **no `Overwrite`**. Do not hand-roll a move.
+
+The bug that made this shared: `File.Move(src, dst, overwrite: false)` throws `IOException` for **two**
+unrelated reasons — a cross-device rename **and** "target already exists". A `catch (IOException)`
+commented as the cross-device fallback that then does `File.Copy(…, overwrite: true)` silently
+**destroys** the existing file. `SafeFileMove` tells them apart by probing `File.Exists(target)` inside
+the catch (present ⇒ collision, throw `FileCollisionException`; absent ⇒ real cross-device, copy with
+`overwrite: false`). Verified by reproducing the loss on pristine HEAD with real payloads and watching it
+disappear after the fix (`tests/ConvertTypeDataLossRegressionTests.cs`,
+`tests/TypeConversionSafetyTests.cs`). Related: sequence numbers (episode ordinals) must never come from
+a loop index local to one call — see the ConvertType section of `docs/api.md` for the authority order.
 
 ## Directory ownership (pre-settled — do not edit outside your area)
 
@@ -122,15 +180,27 @@ naming/layout lives in the backends, and the shared placer moves their pre-laid-
 
 ## Config keys (PluginConfiguration — part of the shared contract)
 
-`SeriesLibraryPath`, `MovieLibraryPath`, `FallbackLibraryPath` (unclassifiable content; empty ⇒ movie path),
+The **complete** set, as in `Configuration/PluginConfiguration.cs`:
 `StagingPath` (empty ⇒ data-dir default), `YtDlpPath` (default `yt-dlp`), `SvtPlayDlPath` (default
-`svtplay-dl`), `MaxConcurrentDownloads` (default 2), `TorrentListenPort` (default 6881).
-Read live via `Plugin.Instance.Configuration` — config changes apply without restart (values are
-read per-use, not cached at startup).
+`svtplay-dl`), `ToolRoutingOverrides` (string[]), `MaxConcurrentDownloads` (default 2),
+`TorrentListenPort` (default 6881). Read live via `Plugin.Instance.Configuration` — config changes
+apply without restart (values are read per-use, not cached at startup).
+
+> **There are NO library-path config keys.** `SeriesLibraryPath`, `MovieLibraryPath` and
+> `FallbackLibraryPath` were **REMOVED** by library-driven placement and do not exist in
+> `PluginConfiguration` — do not reintroduce them, and do not model placement as "configured paths".
+> Destination roots are resolved **live from the user's own Jellyfin libraries** via
+> `Download/LibraryRootResolver.cs`: an explicit `LibraryId` on the submission targets that library's
+> primary folder, otherwise the category picks the first matching-type library in Jellyfin's own
+> ordering (`Series` → `tvshows`; `Movie` **and** `Other` → `movies`). `docs/api.md`
+> ("Library-driven placement") is the contract detail. This paragraph exists because the stale key list
+> made capabilities that (correctly) read AGENTS.md first build a false model of where files go — it
+> cost real time more than once.
 
 ### Config page directory picker (`Configuration/configPage.html`)
 
-The 4 path fields keep an editable text box **and** a "Browse" button. Jellyfin 10.11's native
+`StagingPath` — the only path field left on the page — keeps an editable text box **and** a "Browse"
+button (the same picker still serves any future path field). Jellyfin 10.11's native
 `directorybrowser` component is bundled as an **internal webpack module (numeric id, no AMD/string
 import)** and is **not reachable from an embedded plugin page** — the classic
 `require(['components/directorybrowser/directorybrowser'])` no longer resolves. So the page ships a
@@ -332,13 +402,18 @@ self-hosted Debian arm64 box, both non-obvious):
 
 **2. Staging + library target dirs — server runs, downloads fail.**
 - Symptom: server healthy, but every download fails at the staging/placement step.
-- Cause: a user-created dir referenced by `StagingPath` / `SeriesLibraryPath` / `MovieLibraryPath` /
-  `FallbackLibraryPath` isn't writable by the jellyfin user. The repository installer does **not**
-  help here — these are user-chosen paths.
-- Fix (per configured path):
+- Cause: a directory the plugin must write isn't writable by the jellyfin user — either the
+  `StagingPath` dir, or (now that roots come from Jellyfin, not config) **the primary folder of a
+  Jellyfin library** the download is being placed into. The repository installer does **not** help
+  here: staging is user-chosen and the library folders are the user's own media dirs.
+- Fix (per failing path — the error message names the exact directory):
   ```bash
   sudo chown -R jellyfin:jellyfin /path/to/dir && sudo chmod -R u+rwX /path/to/dir
   ```
+- The plugin **pre-flights** writability (`PlacementPermissions.EnsureWritable`) and fails with the
+  `chown`/`chmod` fix in the message rather than after a long download; it never changes permissions
+  itself. Same check now also guards the **source** side of a convert/change-library move, where a
+  denial is reported as a non-fatal `Warning` on the (successful) result.
 
 **Folder-name collision:** keep exactly one plugin folder, canonical name **`JellyFetch`**. Having
 both `plugins/jellyfetch/` (lowercase) and `plugins/JellyFetch/` can confuse `PluginManager`.

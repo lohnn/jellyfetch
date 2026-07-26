@@ -195,10 +195,19 @@ internal sealed class FakeMediaPlacer : IMediaPlacer
     /// <summary>Gets the library id passed on the most recent call (null for Auto). Lets tests assert inheritance.</summary>
     public string? LastLibraryId { get; private set; }
 
-    public Task<PlacementResult> PlaceAsync(DownloadResult result, string stagingDirectory, string? libraryId, CancellationToken cancellationToken)
+    /// <summary>Gets the user's declared category passed on the most recent call (null = no declaration).</summary>
+    public MediaCategory? LastDeclaredCategory { get; private set; }
+
+    public Task<PlacementResult> PlaceAsync(
+        DownloadResult result,
+        string stagingDirectory,
+        string? libraryId,
+        MediaCategory? declaredCategory,
+        CancellationToken cancellationToken)
     {
         Calls++;
         LastLibraryId = libraryId;
+        LastDeclaredCategory = declaredCategory;
         if (PlaceFunc is not null)
         {
             return PlaceFunc(result, stagingDirectory, libraryId, cancellationToken);

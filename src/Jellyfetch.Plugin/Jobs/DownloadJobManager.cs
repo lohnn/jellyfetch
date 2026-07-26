@@ -143,6 +143,9 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
             SourceUrl = request.SourceUrl,
             Request = request,
             LibraryId = string.IsNullOrWhiteSpace(request.LibraryId) ? null : request.LibraryId,
+            // Capture the user's original declaration up front (normalized: Auto ⇒ null = "no
+            // declaration"), so it survives independently of the backend's later detected Category.
+            DeclaredCategory = NormalizeCategory(request.CategoryHint),
         };
 
         _jobs[job.Id] = job;
@@ -236,6 +239,120 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Collects every file a completed job produced — its own <see cref="DownloadJob.FinalPaths"/> plus
+    /// those of its children. A season-pack parent records the pack's files and each child records its
+    /// own episode, so the union (de-duplicated) is the authoritative set to re-file together.
+    /// </summary>
+    /// <param name="id">Job id.</param>
+    /// <returns>The distinct produced file paths; empty when the job is unknown.</returns>
+    public IReadOnlyList<string> CollectProducedFiles(Guid id)
+    {
+        var job = GetJob(id);
+        if (job is null)
+        {
+            return Array.Empty<string>();
+        }
+
+        return job.FinalPaths
+            .Concat(GetChildren(id).SelectMany(c => c.FinalPaths))
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Records the outcome of a successful re-file: the job (and its children) now live at
+    /// <paramref name="newPaths"/> as <paramref name="category"/>.
+    ///
+    /// <para>The corrected category is written to BOTH <see cref="DownloadJob.Category"/> (effective)
+    /// and <see cref="DownloadJob.DeclaredCategory"/> — the user has, by correcting it, now declared it.
+    /// That also mirrors into the stored request, so a later Retry re-downloads with the right
+    /// declaration instead of repeating the same wrong guess. The ambiguity marker is cleared, since the
+    /// question it posed has been answered.</para>
+    ///
+    /// <para>Children keep their rows but lose their now-stale individual paths: after a whole-set
+    /// re-file the parent holds the authoritative list, and a child path that no longer exists would be
+    /// worse than none. Their category is corrected in step with the parent.</para>
+    /// </summary>
+    /// <param name="id">Job id.</param>
+    /// <param name="category">The category the files were re-filed as.</param>
+    /// <param name="newPaths">The new absolute paths.</param>
+    /// <returns>The updated job, or null when unknown.</returns>
+    public DownloadJob? ApplyReclassification(Guid id, MediaCategory category, IReadOnlyList<string> newPaths)
+    {
+        var job = GetJob(id);
+        if (job is null)
+        {
+            return null;
+        }
+
+        var normalized = NormalizeCategory(category);
+        job.Category = normalized;
+        job.DeclaredCategory = normalized;
+        job.CategoryAmbiguity = null;
+        job.FinalPaths = newPaths.ToList();
+        if (job.Request is not null)
+        {
+            job.Request.CategoryHint = category;
+        }
+
+        if (job.Item is not null)
+        {
+            job.Item.Category = category;
+        }
+
+        foreach (var child in GetChildren(id))
+        {
+            child.Category = normalized;
+            child.DeclaredCategory = normalized;
+            child.CategoryAmbiguity = null;
+            child.FinalPaths = new List<string>();
+            Touch(child);
+        }
+
+        Touch(job);
+        Persist(force: true);
+        return job;
+    }
+
+    /// <summary>
+    /// Records that the automatic classification was RIGHT: clears the ambiguity marker and promotes the
+    /// guessed category to a declaration. Touches no files — this is the "stop asking, it's correct"
+    /// action, without which a correctly-guessed job would carry its marker forever and the marker would
+    /// become ambient noise nobody reads.
+    /// </summary>
+    /// <param name="id">Job id.</param>
+    /// <returns>The updated job, or null when unknown.</returns>
+    public DownloadJob? ConfirmCategory(Guid id)
+    {
+        var job = GetJob(id);
+        if (job is null)
+        {
+            return null;
+        }
+
+        job.CategoryAmbiguity = null;
+        if (job.Category is { } effective)
+        {
+            job.DeclaredCategory = effective;
+            if (job.Request is not null)
+            {
+                job.Request.CategoryHint = effective;
+            }
+        }
+
+        foreach (var child in GetChildren(id))
+        {
+            child.CategoryAmbiguity = null;
+            Touch(child);
+        }
+
+        Touch(job);
+        Persist(force: true);
+        return job;
+    }
+
     /// <summary>Deletes a terminal job from history (children included for group parents). Never deletes media files.</summary>
     /// <param name="id">Job id.</param>
     /// <returns>false when the job does not exist or is still active.</returns>
@@ -283,6 +400,51 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
     /// </summary>
     private static MediaCategory? NormalizeCategory(MediaCategory category) =>
         category == MediaCategory.Auto ? null : category;
+
+    /// <summary>
+    /// Normalizes a backend-supplied ambiguity for persistence: drops one with no human
+    /// <see cref="ClassificationAmbiguity.Summary"/> (the Summary IS the contract — a marker the user
+    /// cannot be shown a reason for is worse than no marker), truncates evidence to
+    /// <see cref="ClassificationAmbiguity.MaxEvidence"/> so one pathological payload cannot bloat the
+    /// job store, and drops the internal <see cref="MediaCategory.Auto"/> placeholder from the
+    /// alternatives (never an offerable choice).
+    /// </summary>
+    /// <param name="ambiguity">The handler-supplied ambiguity, or null.</param>
+    /// <returns>The normalized ambiguity, or null.</returns>
+    private static ClassificationAmbiguity? NormalizeAmbiguity(ClassificationAmbiguity? ambiguity)
+    {
+        if (ambiguity is null || string.IsNullOrWhiteSpace(ambiguity.Summary))
+        {
+            return null;
+        }
+
+        return new ClassificationAmbiguity
+        {
+            Reason = ambiguity.Reason,
+            Summary = ambiguity.Summary.Trim(),
+            Evidence = (ambiguity.Evidence ?? Array.Empty<string>())
+                .Where(e => !string.IsNullOrWhiteSpace(e))
+                .Take(ClassificationAmbiguity.MaxEvidence)
+                .ToList(),
+            Alternatives = (ambiguity.Alternatives ?? Array.Empty<MediaCategory>())
+                .Where(a => a != MediaCategory.Auto)
+                .Distinct()
+                .ToList(),
+            Confidence = ambiguity.Confidence,
+        };
+    }
+
+    /// <summary>
+    /// The EFFECTIVE category of a completed job: the user's declaration when there is one, else the
+    /// backend's detected value. Kept in one place because placement (<see cref="IMediaPlacer"/>) resolves
+    /// it with the same precedence — if these two ever disagree, the API reports a category the files were
+    /// not actually filed under.
+    /// </summary>
+    /// <param name="declared">The user's declaration (already normalized: null ⇒ none).</param>
+    /// <param name="detected">The category the backend recomputed during execution.</param>
+    /// <returns>The effective category, or null when neither says anything.</returns>
+    private static MediaCategory? EffectiveCategory(MediaCategory? declared, MediaCategory detected) =>
+        NormalizeCategory(declared ?? MediaCategory.Auto) ?? NormalizeCategory(detected);
 
     private bool SafeCanHandle(IDownloadHandler handler, DownloadRequest request)
     {
@@ -404,6 +566,22 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
                     throw new InvalidOperationException("The backend resolved this input to zero downloadable items.");
                 }
 
+                // CONTRACT ENFORCEMENT (the declared-category seam): stamp the user's declaration onto
+                // every resolved item, so a handler cannot silently drop it. DownloadItem.Category used to
+                // be write-only — each backend copied CategoryHint into it and nothing ever read it, so a
+                // submitted {"Category":"Series"} was inert. It is now the item-level DECLARATION that
+                // handlers MUST read in ExecuteAsync (e.g. to accept ordinal-only names as episodes), and
+                // the core — not the backend's goodwill — is what puts it there. A declaration also
+                // overrides any classification the handler made during resolve: the user outranks the
+                // guess. Auto ⇒ leave whatever the handler classified.
+                if (request.CategoryHint != MediaCategory.Auto)
+                {
+                    foreach (var item in resolved.Items)
+                    {
+                        item.Category = request.CategoryHint;
+                    }
+                }
+
                 if (resolved.Items.Count == 1)
                 {
                     job.Item = resolved.Items[0];
@@ -434,6 +612,8 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
                             // Children carry no Request, so the placement library must be inherited here
                             // for each child's own placement to target the chosen library.
                             LibraryId = job.LibraryId,
+                            // The user's declaration applies to the whole submission ⇒ inherited too.
+                            DeclaredCategory = job.DeclaredCategory,
                         };
                         _jobs[child.Id] = child;
                     }
@@ -472,7 +652,11 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
                     job.Title = result.Metadata.Title;
                 }
 
-                var placement = await _placer.PlaceAsync(result, staging, job.LibraryId, ct).ConfigureAwait(false);
+                // The user's DECLARED category travels to placement, where it outranks the backend's
+                // recomputed result.Metadata.Category for library-root selection and fallback layout.
+                var placement = await _placer
+                    .PlaceAsync(result, staging, job.LibraryId, job.DeclaredCategory, ct)
+                    .ConfigureAwait(false);
                 job.FinalPaths = placement.FinalPaths.ToList();
 
                 foreach (var path in placement.FinalPaths)
@@ -486,6 +670,20 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
                         _logger.LogWarning(ex, "JellyFetch: failed to report library change for {Path}", path);
                     }
                 }
+
+                // The backend's "I guessed and I'm not confident" admission, captured at the SAME
+                // completion point as Category/FinalPaths — so it is a property of a finished job and
+                // never appears mid-download. Attached to THIS job, which is the group parent in the
+                // fan-out branch below: the ambiguity describes ONE placement decision and is resolved
+                // by ONE re-file of the whole set, so children must not each carry (and each nag about)
+                // the same guess.
+                //
+                // The declaration invariant is enforced HERE rather than trusted to each backend: a
+                // user who declared a category is never told we were unsure about it. That also frees
+                // handlers to set Ambiguity unconditionally on thin evidence.
+                job.CategoryAmbiguity = job.DeclaredCategory is null
+                    ? NormalizeAmbiguity(result.Ambiguity)
+                    : null;
 
                 // Post-download fan-out: one physical download (e.g. a season-pack torrent) that
                 // produced multiple logical episodes. Materialize born-Completed display children and
@@ -501,7 +699,13 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
                     // probe (I-098). SVT quirk: SeasonNumber carries the YEAR — intentional, do not
                     // "correct". Treat literal "NA" as null.
                     var meta = result.Metadata;
-                    job.Category = NormalizeCategory(meta.Category);
+                    // job.Category is the EFFECTIVE category — what the item was actually placed as. It is
+                    // therefore "declaration, else detection", matching what the placer just did; it must
+                    // NOT be a bare overwrite with the inferred value, which is how a declared Series used
+                    // to be silently reported (and placed) as whatever the backend guessed. The user's
+                    // original declaration stays in job.DeclaredCategory, so a client can still tell
+                    // "declared and honored" (equal) from "auto-detected" (DeclaredCategory null).
+                    job.Category = EffectiveCategory(job.DeclaredCategory, meta.Category);
                     job.SeriesName = NullIfNa(meta.SeriesName);
                     job.SeasonNumber = meta.SeasonNumber;
                     job.EpisodeNumber = meta.EpisodeNumber;
@@ -610,7 +814,10 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
                 SourceUrl = parent.SourceUrl,
                 Percent = 100,
                 FinalPaths = new List<string> { finalPath },
-                Category = NormalizeCategory(meta.Category),
+                // Effective = declaration (which applies to every episode of the pack) else detected.
+                Category = EffectiveCategory(parent.DeclaredCategory, meta.Category),
+                // The parent-level user declaration applies to every episode of a season pack.
+                DeclaredCategory = parent.DeclaredCategory,
                 SeriesName = NullIfNa(meta.SeriesName),
                 SeasonNumber = meta.SeasonNumber,
                 EpisodeNumber = meta.EpisodeNumber,

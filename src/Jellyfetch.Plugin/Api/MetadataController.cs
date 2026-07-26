@@ -56,6 +56,31 @@ public class ConvertTypeRequest
     /// </summary>
     [Required]
     public string TargetType { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets the target SERIES name, for <c>TargetType: "Series"</c>. Optional but strongly
+    /// recommended when converting a mis-detected episode: without it the server must derive the series
+    /// identity from evidence (a grouping folder that holds several ordinal-named videos), and where
+    /// there is no such evidence it falls back to the item's own title — which for an episode yields a
+    /// one-episode series named after that episode. Sending this makes the outcome unambiguous, and it
+    /// is how several episodes are gathered into ONE series: convert each with the same SeriesName.
+    /// Ignored for Movie/Other.
+    /// </summary>
+    public string? SeriesName { get; set; }
+
+    /// <summary>
+    /// Gets or sets the season number for <c>TargetType: "Series"</c>. Optional. Null ⇒ parsed from the
+    /// file name (<c>S02E05</c>/<c>2x05</c>) when it says so, else season 1.
+    /// </summary>
+    public int? Season { get; set; }
+
+    /// <summary>
+    /// Gets or sets the episode number for <c>TargetType: "Series"</c>. Optional. Null ⇒ parsed from the
+    /// file name when it carries a real ordinal (<c>S01E03</c>, <c>1x03</c>, <c>"003 - Title.mp4"</c>),
+    /// otherwise the next free slot in the destination season folder. It is never the loop index: that
+    /// is what made every conversion restart at E01 and overwrite the previous episode.
+    /// </summary>
+    public int? Episode { get; set; }
 }
 
 /// <summary>Request body for POST /Jellyfetch/Metadata/Items/{itemId}/ChangeLibrary.</summary>
@@ -291,8 +316,22 @@ public class MetadataController : ControllerBase
             return BadRequest(new { Error = kindError });
         }
 
+        if (request.Season is < 0 || request.Episode is < 0)
+        {
+            return BadRequest(new { Error = "Season and Episode must be zero or positive when supplied." });
+        }
+
+        // An explicit declaration (series name / season / episode) always beats the server's derived
+        // guess — see SeriesDeclaration. Absent entirely ⇒ null, and the server derives.
+        var declaration = new SeriesDeclaration
+        {
+            SeriesName = request.SeriesName,
+            Season = request.Season,
+            Episode = request.Episode,
+        };
+
         var result = await _library
-            .ConvertTypeAsync(itemId, targetCategory!.Value, cancellationToken)
+            .ConvertTypeAsync(itemId, targetCategory!.Value, cancellationToken, declaration.IsEmpty ? null : declaration)
             .ConfigureAwait(false);
 
         return MapConvertResult(result);

@@ -7,14 +7,36 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import se.lohnn.jellyfetch.api.JellyFetchApi
 import se.lohnn.jellyfetch.api.LibraryInfo
+import se.lohnn.jellyfetch.api.SubmitCategory
 
 /**
- * The share-popup library picker's decision logic, extracted android.view-free
- * (I-159) so the load/select/confirm contract is JVM-unit-testable without a
- * device. The [JellyFetchApi] is injected as a closure ([apiProvider]) — same
- * seam as [se.lohnn.jellyfetch.correction.CorrectionViewModel].
+ * The share popup's submit-option logic (library picker + kind declaration),
+ * extracted android.view-free (I-159) so the load/select/confirm contract is
+ * JVM-unit-testable without a device. The [JellyFetchApi] is injected as a
+ * closure ([apiProvider]) — same seam as
+ * [se.lohnn.jellyfetch.correction.CorrectionViewModel].
+ *
+ * It owns TWO independent submit-time selectors, which look similar but are not:
+ *
+ *  • **Library** (`LibraryId`) — a variable-length list fetched from the server,
+ *    so it needs lazy loading, a loading state and a failure state. Chooses the
+ *    destination ROOT only.
+ *  • **Kind** (`Category`) — four compile-time-known values, no I/O, no failure
+ *    mode. Chooses the LAYOUT (and, absent a library pick, the root).
+ *
+ * These are NOT redundant: per docs/api.md an explicit `LibraryId` supersedes
+ * category-driven ROOT selection but the LAYOUT still keys off the category — so
+ * picking the "Shows" library does **not** fix a series filed as N movies. Only
+ * the kind declaration does. That is why both exist.
  *
  * Load-bearing invariants (all covered by SharePickerViewModelTest):
+ *
+ *  • **Kind defaults to [SubmitCategory.AUTO]** — no declaration, exactly today's
+ *    server behavior. An untouched picker submits what it always submitted.
+ *  • **A kind declaration is never blocked by anything**: it needs no network, so
+ *    a failed library load (or an offline server) cannot prevent the user from
+ *    declaring "this is a Series" — which is the one lever that fixes the
+ *    ordinal-filename misfiling this feature exists for.
  *
  *  • **Auto is the default** and is always available regardless of the library
  *    list. Auto ⇒ NO `LibraryId` is sent on submit (server classifies as today).
@@ -30,7 +52,8 @@ import se.lohnn.jellyfetch.api.LibraryInfo
  *    placeable libraries can be selected; a non-placeable row can't be picked.
  *
  * The picker itself does NOT submit — it computes [selectedLibraryId] (null for
- * Auto) and the host ([se.lohnn.jellyfetch.ShareActivity]) passes it to
+ * Auto) and [selectedCategory], and the host
+ * ([se.lohnn.jellyfetch.ShareActivity]) passes both to
  * [JellyFetchApi.submitUrl] / [JellyFetchApi.submitTorrent].
  */
 class SharePickerViewModel(
@@ -52,6 +75,23 @@ class SharePickerViewModel(
             val sel = _state.value.selection
             return if (sel is LibrarySelection.Explicit && sel.library.isPlaceable) sel.library.id else null
         }
+
+    /**
+     * The value to send as `Category` on submit — the user's kind DECLARATION.
+     * [SubmitCategory.AUTO] (the default) means "no declaration"; the transports
+     * translate that into the documented no-op form for each endpoint.
+     */
+    val selectedCategory: SubmitCategory
+        get() = _state.value.category
+
+    /**
+     * Declare the kind (or clear the declaration with [SubmitCategory.AUTO]).
+     * Unlike [selectLibrary] this can never fail or be rejected: the values are
+     * compile-time constants and no server round-trip is involved.
+     */
+    fun selectCategory(category: SubmitCategory) {
+        _state.update { it.copy(category = category) }
+    }
 
     /**
      * Called the first time the user opens the dropdown. Triggers the LAZY
@@ -100,10 +140,12 @@ class SharePickerViewModel(
     }
 }
 
-/** Immutable UI state for the library picker. */
+/** Immutable UI state for both submit-time selectors. */
 data class SharePickerState(
     val loadPhase: LoadPhase = LoadPhase.Idle,
     val selection: LibrarySelection = LibrarySelection.Auto,
+    /** The kind declaration. [SubmitCategory.AUTO] = untouched = no declaration. */
+    val category: SubmitCategory = SubmitCategory.AUTO,
 ) {
     /** Libraries to render as pickable rows (empty until a successful load). */
     val libraries: List<LibraryInfo>

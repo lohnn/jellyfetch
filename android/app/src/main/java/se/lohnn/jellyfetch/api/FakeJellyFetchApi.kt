@@ -231,7 +231,12 @@ class FakeJellyFetchApi : JellyFetchApi {
         }
     }
 
-    override fun submitUrl(url: String, libraryId: String?, callback: (Result<String>) -> Unit) {
+    override fun submitUrl(
+        url: String,
+        libraryId: String?,
+        category: SubmitCategory,
+        callback: (Result<String>) -> Unit,
+    ) {
         respond(callback) {
             val id = "job-${idCounter.getAndIncrement()}"
             synchronized(lock) {
@@ -239,8 +244,9 @@ class FakeJellyFetchApi : JellyFetchApi {
                     0,
                     Job(
                         id = id,
-                        title = titleWithLibrary(url, libraryId),
+                        title = titleWithSubmitOptions(url, libraryId, category),
                         state = JobState.QUEUED,
+                        declaredCategory = category.declaredJobCategory,
                     ),
                 )
             }
@@ -249,7 +255,13 @@ class FakeJellyFetchApi : JellyFetchApi {
         }
     }
 
-    override fun submitTorrent(fileName: String, bytes: ByteArray, libraryId: String?, callback: (Result<String>) -> Unit) {
+    override fun submitTorrent(
+        fileName: String,
+        bytes: ByteArray,
+        libraryId: String?,
+        category: SubmitCategory,
+        callback: (Result<String>) -> Unit,
+    ) {
         respond(callback) {
             val id = "job-${idCounter.getAndIncrement()}"
             synchronized(lock) {
@@ -257,8 +269,9 @@ class FakeJellyFetchApi : JellyFetchApi {
                     0,
                     Job(
                         id = id,
-                        title = titleWithLibrary(fileName, libraryId),
+                        title = titleWithSubmitOptions(fileName, libraryId, category),
                         state = JobState.QUEUED,
+                        declaredCategory = category.declaredJobCategory,
                     ),
                 )
             }
@@ -267,9 +280,18 @@ class FakeJellyFetchApi : JellyFetchApi {
         }
     }
 
-    /** Demo aid: annotate the fake job title with the chosen library so a manual run shows LibraryId flowed through. */
-    private fun titleWithLibrary(base: String, libraryId: String?): String =
-        if (libraryId.isNullOrBlank()) base else "$base  [→ $libraryId]"
+    /**
+     * Demo aid: annotate the fake job title with the chosen library AND kind
+     * declaration, so a manual offline run visibly proves both flowed through the
+     * seam (the fake is the only place a dev without a server can see this).
+     */
+    private fun titleWithSubmitOptions(base: String, libraryId: String?, category: SubmitCategory): String {
+        val notes = buildList {
+            if (!libraryId.isNullOrBlank()) add("→ $libraryId")
+            if (category.isDeclaration) add("declared ${category.wireName}")
+        }
+        return if (notes.isEmpty()) base else "$base  [${notes.joinToString(", ")}]"
+    }
 
     override fun listJobs(callback: (Result<List<Job>>) -> Unit) {
         respond(callback) {
@@ -580,6 +602,85 @@ class FakeJellyFetchApi : JellyFetchApi {
                 message = "Files moved and a library rescan was triggered. The re-typed item " +
                     "will appear via GET /Metadata/Items/ByPath once the scan finishes.",
             )
+        }
+    }
+
+    // --- Ambiguous-classification resolution (jellyfin-plugin, 2026-07-25) -----
+
+    /**
+     * Fake [JellyFetchApi.reclassifyJob]. Deliberately does NOT go item-by-item: it
+     * mirrors the server's one-plan semantics by clearing the whole job's ambiguity
+     * and rewriting all of its paths in a single step, so the UI is exercised against
+     * the real shape (one call, one result, badge gone) rather than a client-side loop
+     * the real server doesn't have.
+     */
+    override fun reclassifyJob(
+        jobId: String,
+        category: ConvertTarget,
+        seriesName: String?,
+        season: Int?,
+        episode: Int?,
+        libraryId: String?,
+        callback: (Result<ConvertTypeResult>) -> Unit,
+    ) {
+        respond(callback) {
+            val job = synchronized(lock) { jobs.firstOrNull { it.id == jobId } }
+                ?: throw java.io.IOException("Job not found (HTTP 404).")
+            // Mirror the server's 400 no-op guard.
+            if (job.category?.name == category.name) {
+                throw IllegalStateException("This download is already filed as a ${category.wireName}.")
+            }
+            val title = seriesName?.takeIf { it.isNotBlank() } ?: job.seriesName ?: job.title
+            val root = when (category) {
+                ConvertTarget.MOVIE -> "/media/movies"
+                ConvertTarget.SERIES -> "/media/series"
+                ConvertTarget.OTHER -> "/media/home-videos"
+            }
+            val itemDirectory = "$root/$title"
+            // One plan over EVERY file the job produced — and, for Series, coherent
+            // E01/E02/E03 numbering across the set. That coherence is the reason this
+            // is server-side and job-keyed rather than N client-side convert calls.
+            val count = job.finalPaths.size.coerceAtLeast(1)
+            val movedPaths = (1..count).map { n ->
+                when (category) {
+                    ConvertTarget.SERIES ->
+                        "$itemDirectory/Season ${(season ?: 1).toString().padStart(2, '0')}/" +
+                            "$title - S${(season ?: 1).toString().padStart(2, '0')}" +
+                            "E${((episode ?: 1) + n - 1).toString().padStart(2, '0')}.mkv"
+                    else -> "$itemDirectory/$title${if (count > 1) " ($n)" else ""}.mkv"
+                }
+            }
+            mutate(jobId) {
+                it.copy(
+                    // Ambiguity resolved ⇒ badge disappears; the correction is now a
+                    // DECLARATION, so a later Retry re-downloads with it.
+                    categoryAmbiguity = null,
+                    category = category.asJobCategory,
+                    declaredCategory = category.asJobCategory,
+                    finalPaths = movedPaths,
+                )
+            }
+            ConvertTypeResult(
+                sourceItemId = jobId,
+                targetType = category,
+                status = "RescanPending",
+                newLibraryRoot = root,
+                movedPaths = movedPaths,
+                itemDirectory = itemDirectory,
+                title = title,
+                message = "Files re-filed and a library rescan was triggered.",
+            )
+        }
+    }
+
+    override fun confirmJobCategory(jobId: String, callback: (Result<Job>) -> Unit) {
+        respond(callback) {
+            val job = synchronized(lock) { jobs.firstOrNull { it.id == jobId } }
+                ?: throw java.io.IOException("Job not found (HTTP 404).")
+            // Touches no files: clears the ambiguity and promotes the guess to a
+            // declaration, so the badge does not come back on the next poll.
+            mutate(jobId) { it.copy(categoryAmbiguity = null, declaredCategory = it.category) }
+            synchronized(lock) { jobs.first { it.id == job.id } }
         }
     }
 

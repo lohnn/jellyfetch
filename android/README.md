@@ -5,8 +5,10 @@ A minimal companion app for the [JellyFetch](../) Jellyfin plugin. It does these
 - **Catch links and files** shared or opened from other apps — a video URL shared from the
   SVT Play or YouTube app, a link shared from a browser, a tapped `magnet:` link, or an opened
   `.torrent` file — and submit them to your JellyFetch plugin.
+- **Declare what it is** at share time (**Auto / Movie / Series / Other**) — see below.
 - **Settings**: the server URL + API key to reach the plugin.
 - **Dashboard**: a live list of downloads with progress, and cancel/retry/remove actions.
+- **Fix a wrong guess in one tap** when the server tells you it wasn't sure what it downloaded.
 - **All library items**: browse/search the items JellyFetch has filed, with poster thumbnails,
   and **correct their metadata** (re-match to the right title, or convert an item's type).
 
@@ -19,6 +21,47 @@ The app is built with **Jetpack Compose + Material3**. The colour scheme is a fu
 (magenta-seeded) tonal palette with full light/dark support; error/warning affordances stay
 red/amber (fuchsia never signals "something wrong"). All screens — dashboard, share-confirm,
 settings, job detail, all-items, and the metadata-correction sheet — are Compose.
+
+## Saying what you're downloading (the kind declaration)
+
+The share sheet shows a **What is this?** row — `Auto` · `Movie` · `Series` · `Other` — with
+**Auto** preselected. Auto means "no declaration": the server classifies as it always has, so
+ignoring the row changes nothing.
+
+**Why it exists.** Some file names are genuinely undecidable. A torrent containing
+`001 - Wayside.mp4`, `002 - Wayside.mp4`, `003 - Wayside.mp4` looks *identical* whether it's
+three episodes of a series or three items of a numbered box set — no amount of filename evidence
+separates them. Guessed wrong, a series lands as N standalone movies. Picking **Series** here is
+what tells the plugin to build a proper `Wayside/Season 01/Wayside - S01E01.mp4` tree: your
+declaration selects the *kind*, and the plugin's parser supplies the *number*.
+
+The declaration reaches **both** submit paths — shared/tapped links and magnets (JSON
+`Category`), and uploaded `.torrent` files (`?category=` query param) — and it **outranks** the
+server's own guess for both the destination library and the folder layout.
+
+> Note it is a different control from **Place in library** below it, and they are not
+> interchangeable: the library picker chooses the destination *root*, while the kind drives the
+> *layout*. Sending a series to your "Shows" library does **not** by itself stop it being filed
+> as movies — only the kind declaration does.
+>
+> Current plugin limitation: for plain web-media URLs (YouTube/SVT Play) the declaration
+> currently steers the library root but not yet the internal folder shape. The magnet/`.torrent`
+> path — the one this feature exists for — honours it fully.
+
+## When the server says it guessed
+
+Under Auto the plugin sometimes classifies confidently and sometimes concludes it genuinely
+cannot tell. When it can't, it **still files the download** (immediately usable) and flags it:
+
+- the dashboard row shows an amber **"Guessed Movie — tap to check"** badge,
+- the job detail screen explains *in the server's own words* why it was unsure, lists the
+  evidence (usually the file names), and offers one button per plausible alternative plus
+  **"That's right, keep it"**.
+
+Nothing blocks and nothing pops up: a wrong guess costs one tap to fix, so interrupting every
+ambiguous share to ask would be a worse trade. Tapping a correction re-files **every** file the
+download produced in one server-side operation (so a three-episode pack comes out E01/E02/E03,
+not three copies of E01), then waits for Jellyfin to reindex before saying it's done.
 
 ## Setup
 
@@ -105,6 +148,21 @@ The overridden binary is a native arm64 build (e.g. from
 release `platform-tools-36.0.0`) dropped into `$SDK/build-tools/36.0.0/aapt2`. Keep the override
 a **command-line flag only** — never commit it to `gradle.properties`, because it points at an
 arm64 path that would break x86-64 and CI builds (where stock `aapt2` is correct).
+
+Provisioning that binary from scratch, since the release layout is easy to get wrong: the
+`platform-tools-36.0.0` release exposes a **bare `aapt2` asset**, not the `…-aarch64.zip` archive
+name you might guess (that 404s). Enumerate the assets rather than constructing a URL:
+
+```bash
+curl -fsSL -o aapt2 \
+  https://github.com/Commit451/android-arm-build-tools/releases/download/platform-tools-36.0.0/aapt2
+chmod +x aapt2 && cp aapt2 "$ANDROID_HOME/build-tools/36.0.0/aapt2"
+```
+
+Symptom if you skip this: `:app:processDebugResources` fails with
+`AAPT2 … Daemon startup failed` and, just above it, `rosetta error: failed to open elf at
+/lib64/ld-linux-x86-64.so.2`. Note `:app:compileDebugKotlin` still **passes** in that state — a
+green Kotlin compile is not evidence the module builds, and the unit tests need the R class too.
 
 ## Screenshot tests (Compose Preview → PNG)
 

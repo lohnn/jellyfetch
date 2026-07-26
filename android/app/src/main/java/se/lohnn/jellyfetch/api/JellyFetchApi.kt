@@ -31,15 +31,31 @@ interface JellyFetchApi {
      * Submit a URL or magnet URI. Returns the new job id. [libraryId] is the
      * explicit placement target (a [LibraryInfo.id] from [listLibraries]); pass
      * null for "Auto" (server classifies as today — no LibraryId sent).
+     * [category] is the user's kind DECLARATION (docs/api.md `Category`);
+     * [SubmitCategory.AUTO] is the default and means "no declaration".
      */
-    fun submitUrl(url: String, libraryId: String? = null, callback: (Result<String>) -> Unit)
+    fun submitUrl(
+        url: String,
+        libraryId: String? = null,
+        category: SubmitCategory = SubmitCategory.AUTO,
+        callback: (Result<String>) -> Unit,
+    )
 
     /**
      * Submit raw .torrent bytes read from a content URI. Returns the new job id.
      * [libraryId] is the explicit placement target (sent as the `?libraryId=`
-     * query param per the v2 contract); null = Auto (omit it).
+     * query param per the v2 contract); null = Auto (omit it). [category] is the
+     * kind declaration, sent as the `?category=` query param on THIS endpoint
+     * (the /Downloads endpoint carries it in the JSON body instead — see
+     * [SubmitCategory]).
      */
-    fun submitTorrent(fileName: String, bytes: ByteArray, libraryId: String? = null, callback: (Result<String>) -> Unit)
+    fun submitTorrent(
+        fileName: String,
+        bytes: ByteArray,
+        libraryId: String? = null,
+        category: SubmitCategory = SubmitCategory.AUTO,
+        callback: (Result<String>) -> Unit,
+    )
 
     /** Poll the current job list. */
     fun listJobs(callback: (Result<List<Job>>) -> Unit)
@@ -171,6 +187,78 @@ interface JellyFetchApi {
         target: ConvertTarget,
         callback: (Result<ConvertTypeResult>) -> Unit,
     )
+
+    // --- Ambiguous-classification resolution (jellyfin-plugin contract 2026-07-25).
+    // Both are JOB-keyed, not item-keyed, and that is the whole point: ambiguity is
+    // discovered at DOWNLOAD time, and one ambiguous download can produce N library
+    // items (a 3-episode season pack). Resolving it as N client-side [convertType]
+    // calls could half-succeed — "2 of 3 moved, then a 400" — leaving the library in
+    // a state neither side designed, and could not guarantee coherent E01/E02/E03
+    // numbering across the set. So the server takes the whole job as one validated
+    // plan and the client never learns N.
+
+    /**
+     * Re-file EVERY file a job produced under a corrected category, in ONE
+     * server-side validated plan (`POST /Downloads/{id}/Reclassify`). Use this for
+     * anything reached from a JOB row; [convertType] remains the right call for a
+     * single item reached by browsing the library.
+     *
+     * [seriesName]/[season]/[episode] are optional and only meaningful for
+     * [ConvertTarget.SERIES] — they name the target series so N episodes gather into
+     * ONE folder rather than N one-episode series (the same trap [convertType]'s
+     * `SeriesName` addition fixed). Omit them and the server derives numbering from
+     * the file-name ordinals, then the next free slot on disk.
+     *
+     * [libraryId] optionally corrects the destination LIBRARY in the same move.
+     * "Wrong library" is the sibling mistake of "wrong kind", and fixing both at once
+     * beats re-file-then-change-library: that would mean two rescans and two chances
+     * to fail. Null keeps the category-driven root.
+     *
+     * Note [category] is a [ConvertTarget], which structurally cannot express "Auto" —
+     * and that is correct, not an oversight. The server rejects `{"Category":"Auto"}`
+     * here with a 400, because Auto means "no declaration" and re-filing IS a
+     * declaration. Using the three-valued type makes that unrepresentable rather than
+     * merely rejected.
+     *
+     * ASYNC, exactly like [convertType]: the 202 carries the SAME
+     * [ConvertTypeResult], so the caller reuses the existing poll-rebind flow
+     * verbatim — poll [getItemByPath] with [ConvertTypeResult.rebindPath] until the
+     * scoped rescan lands. The whole plan is validated before a single byte moves,
+     * so a failure means nothing was touched.
+     *
+     * Failure modes worth distinguishing to the user: `400` invalid/no-op/nothing to
+     * re-file, `403` a permission problem (the message names the directory and the
+     * chown/chmod fix), `404` unknown job, `409` superseded — the files already moved,
+     * so re-read the job rather than retrying.
+     *
+     * On success the job's `CategoryAmbiguity` is cleared (the badge disappears) and
+     * its `Category`/`DeclaredCategory`/`FinalPaths` are updated — so a later Retry
+     * re-downloads with the corrected declaration.
+     */
+    fun reclassifyJob(
+        jobId: String,
+        category: ConvertTarget,
+        seriesName: String? = null,
+        season: Int? = null,
+        episode: Int? = null,
+        libraryId: String? = null,
+        callback: (Result<ConvertTypeResult>) -> Unit,
+    )
+
+    /**
+     * Accept the server's guess (`POST /Downloads/{id}/ConfirmCategory`) — the
+     * "that's right, stop nagging" dismiss. Touches NO files: it clears
+     * `CategoryAmbiguity` and promotes the effective category to a declaration.
+     *
+     * This is not a nicety. Without it a *correctly*-guessed item badges forever, and
+     * a permanent marker is exactly the ambient noise that trains users to ignore the
+     * marker that matters. Returns the updated [Job] (200), or `404` for an unknown job.
+     *
+     * IDEMPOTENT (verified live): confirming an already-confirmed or never-ambiguous
+     * job is a successful 200 no-op, not a conflict. So a double-tap, or a retry after
+     * a dropped response, is safe and needs no client-side guard.
+     */
+    fun confirmJobCategory(jobId: String, callback: (Result<Job>) -> Unit)
 }
 
 /** Movie vs Series — the two library kinds the correction feature covers. */
@@ -200,12 +288,91 @@ enum class LibraryItemType {
 }
 
 /**
+ * The server's admission that it GUESSED a job's category and isn't confident
+ * (`CategoryAmbiguity` on JobDto, jellyfin-plugin contract 2026-07-25).
+ *
+ * Semantics that shape the whole UI, straight from the contract:
+ *
+ *  • **Present only when the server guessed AND was unsure.** A confidently
+ *    auto-detected job (a clean `S01E03` scene release) carries nothing. This is
+ *    deliberately NOT derivable from `declaredCategory == null && category != null`
+ *    — that is true of *every* auto classification, and a badge that is always on
+ *    is a badge nobody reads.
+ *  • **Never present on a declared job.** Contract INVARIANT: if
+ *    [Job.declaredCategory] is non-null this is always null. The app therefore never
+ *    tells a user "you said Series but we're unsure".
+ *  • **Completed jobs only.** Populated at the Processing→Completed transition,
+ *    alongside `Category`/`FinalPaths`. There is no mid-download ambiguity state.
+ *  • **Group parents only.** For a season-pack fan-out the parent carries this and
+ *    the children do not — one badge per decision, resolving the whole set.
+ *
+ * The files are already placed and usable; this is an ambient marker, never a gate.
+ */
+data class CategoryAmbiguity(
+    /**
+     * A complete, self-contained, server-authored human sentence phrased as the
+     * question the user must answer, e.g. *"3 similarly-named video files numbered
+     * 001-003 — episodes of a series, or a numbered box set?"*.
+     *
+     * **Rendered VERBATIM.** Contract-guaranteed non-null/non-empty when this object
+     * exists. It deliberately does not live in `strings.xml`: the classification
+     * vocabulary belongs to the backend that produced it, and a copy here would
+     * silently drift from the evidence it describes.
+     */
+    val summary: String,
+    /**
+     * Machine-readable ambiguity kind (e.g. `"OrdinalNumbering"`). A closed-ish
+     * vocabulary — treat an UNKNOWN value as generic and fall back to [summary].
+     * Usable for an icon; never for text the user reads.
+     */
+    val reason: String? = null,
+    /**
+     * The concrete evidence behind the guess, e.g. the ambiguous file names. Also
+     * rendered verbatim, as secondary lines. Contract caps this at 8 entries and it
+     * MAY be empty.
+     */
+    val evidence: List<String> = emptyList(),
+    /**
+     * What the server thinks it might have been instead, best-first — these drive
+     * the one-tap correction buttons. MAY be empty; see [resolutionChoices] for the
+     * fallback the contract prescribes.
+     */
+    val alternatives: List<ConvertTarget> = emptyList(),
+    /**
+     * Server confidence 0..1. **Diagnostic only — never rendered.** The presence of
+     * this object is the low-confidence signal; showing a number would invite the
+     * user to arbitrate a threshold that is not theirs to arbitrate.
+     */
+    val confidence: Double? = null,
+) : java.io.Serializable {
+
+    /**
+     * The correction buttons to offer. Uses [alternatives] when the server supplied
+     * them; when it didn't (contract says the array may be empty), falls back to
+     * every kind *except* the one already chosen — because an empty list must still
+     * leave the user a way to correct a wrong guess, and re-picking the current
+     * category is a no-op the server rejects with a 400 anyway.
+     */
+    fun resolutionChoices(current: JobCategory?): List<ConvertTarget> {
+        val currentTarget = current?.let { ConvertTarget.parse(it.name) }
+        return alternatives.ifEmpty { ConvertTarget.entries }
+            .filter { it != currentTarget }
+            .distinct()
+    }
+}
+
+/**
  * The destination of a [JellyFetchApi.convertType] — deliberately SEPARATE from
  * [LibraryItemType] (which only means Movie/Series and drives remote-search kind
  * selection). [OTHER] is not a real Jellyfin item kind: server-side it relocates
  * the item into the fallback library root, and the fallback library decides what
  * it becomes on rescan. Keeping it out of [LibraryItemType] avoids polluting the
  * search-type logic with a value the RemoteSearch API can't accept.
+ *
+ * Also the vocabulary of [JellyFetchApi.reclassifyJob] and of
+ * [CategoryAmbiguity.alternatives] — the server uses the same three kinds for
+ * "convert this item" and "re-file this whole job", so this type is shared rather
+ * than duplicated.
  */
 enum class ConvertTarget {
     MOVIE, SERIES, OTHER;
@@ -215,6 +382,13 @@ enum class ConvertTarget {
         MOVIE -> "Movie"
         SERIES -> "Series"
         OTHER -> "Other"
+    }
+
+    /** The equivalent resolved-job category — the same three kinds under another name. */
+    val asJobCategory: JobCategory get() = when (this) {
+        MOVIE -> JobCategory.MOVIE
+        SERIES -> JobCategory.SERIES
+        OTHER -> JobCategory.OTHER
     }
 
     /**
@@ -331,6 +505,13 @@ data class ConvertTypeResult(
     val title: String? = null,
     /** Human next-step text from the server (now points at ByPath). */
     val message: String? = null,
+    /**
+     * A NON-FATAL problem the server hit while cleaning up the source side (e.g. it
+     * moved the files but couldn't remove the now-empty source directory). The
+     * operation SUCCEEDED — surface this as a warning, never as an error, or the UI
+     * will report a completed re-file as a failure.
+     */
+    val warning: String? = null,
 ) : java.io.Serializable {
     /** The most reliable path to poll [JellyFetchApi.getItemByPath] with after a convert. */
     val rebindPath: String?
@@ -376,6 +557,81 @@ enum class JobState {
 
     val isRetryable: Boolean
         get() = this == FAILED || this == CANCELLED
+}
+
+/**
+ * The user's kind DECLARATION at submit time — the *request* side of `Category`,
+ * deliberately a SEPARATE type from the response-side [JobCategory].
+ *
+ * Why two enums for one wire field: docs/api.md is explicit that the **request**
+ * `Category` accepts `"Auto"` while the **resolved** `Category` on a returned Job
+ * never emits it (it is `null` until classified). Folding them into one enum would
+ * force an `AUTO` member into the response type and reintroduce exactly the
+ * "is this unclassified or is this literally Auto?" ambiguity that [JobCategory]'s
+ * doc comment warns against. Requests declare; responses report.
+ *
+ * This is not a hint — jellyfin-plugin's contract (AGENTS.md § "the declared-category
+ * seam") states an explicit value **outranks** every automatic classification: it
+ * decides both the target library root and the series-vs-movie *layout*. That is the
+ * whole point: an ordinal-only file name (`001 - Foo.mp4`) is irreducibly ambiguous
+ * between "episode 1 of a series" and "item 1 of a numbered box set", and no amount
+ * of filename evidence resolves it. The declaration selects the KIND; the backend's
+ * parser supplies the NUMBER.
+ *
+ * [OTHER] is a REAL placement category (it falls to the movies-type library root), not a
+ * synonym for [AUTO] — jellyfin-plugin asked for it to be user-selectable for people with
+ * a Home Videos setup, and they own the vocabulary, so all four are offered.
+ *
+ * ⚠ The two submit endpoints carry this field by DIFFERENT mechanisms — JSON body
+ * on `POST /Downloads`, `?category=` query param on `POST /Downloads/Torrent`. Do not
+ * assume symmetry; see [HttpJellyFetchApi].
+ */
+enum class SubmitCategory {
+    /** No declaration — the server classifies as it does today. The default. */
+    AUTO,
+    MOVIE,
+    SERIES,
+    OTHER;
+
+    /** The PascalCase wire token. The server parses case-insensitively, but match the docs. */
+    val wireName: String get() = when (this) {
+        AUTO -> "Auto"
+        MOVIE -> "Movie"
+        SERIES -> "Series"
+        OTHER -> "Other"
+    }
+
+    /** True for a real declaration — i.e. anything the server should let outrank its own guess. */
+    val isDeclaration: Boolean get() = this != AUTO
+
+    /**
+     * The [JobCategory] the server will echo back as `DeclaredCategory` for this
+     * submission — `null` for [AUTO], which the server records as "no declaration".
+     * The bridge between the request enum and the response enum.
+     */
+    val declaredJobCategory: JobCategory? get() = when (this) {
+        AUTO -> null
+        MOVIE -> JobCategory.MOVIE
+        SERIES -> JobCategory.SERIES
+        OTHER -> JobCategory.OTHER
+    }
+
+    companion object {
+        /**
+         * The values offered in the share UI, in display order — AUTO first because it
+         * is the default and the no-op. The full wire vocabulary, per jellyfin-plugin's
+         * request to surface OTHER too.
+         */
+        val userSelectable: List<SubmitCategory> = listOf(AUTO, MOVIE, SERIES, OTHER)
+
+        /** Tolerant parse (I-134): unknown/absent/blank → [AUTO], never a throw. */
+        fun parse(raw: String?): SubmitCategory = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "movie" -> MOVIE
+            "series" -> SERIES
+            "other" -> OTHER
+            else -> AUTO
+        }
+    }
 }
 
 /**
@@ -446,8 +702,30 @@ data class Job(
      * SeriesName-based inference already gives a reasonable pre-completion
      * hint if a caller wants one. Each entry in [children] carries its own
      * independently-parsed `category`.
+     *
+     * NOTE this is the **EFFECTIVE** category (what the item was actually filed
+     * as) — see [declaredCategory] for what the user asked for.
      */
     val category: JobCategory? = null,
+    /**
+     * The user's ORIGINAL declaration at submit time (`DeclaredCategory`,
+     * jellyfin-plugin 2026-07-25), or null when the submission was Auto — which is
+     * the common case. Additive/optional: an older server omits it entirely and it
+     * parses as null.
+     *
+     * This is the wire-level answer to *"did the user say Series, or did we guess
+     * Series?"* — the distinction that makes an honest "we guessed" badge possible
+     * at all. See [wasDeclared] / [wasAutoDetected].
+     */
+    val declaredCategory: JobCategory? = null,
+    /**
+     * Present ONLY when the server guessed this job's [category] and wasn't
+     * confident (jellyfin-plugin, 2026-07-25). Null is overwhelmingly the common
+     * case — including for every confident auto-classification. See
+     * [CategoryAmbiguity] for the full semantics, and [needsCategoryReview] for the
+     * render gate.
+     */
+    val categoryAmbiguity: CategoryAmbiguity? = null,
     // Per-episode metadata (jellyfin-plugin, confirmed 2026-07-04): nullable,
     // populated at COMPLETION only (svtplay-dl --nfo probe). Queued/downloading
     // children render their pre-download human label from [title] instead
@@ -464,6 +742,32 @@ data class Job(
      * to whatever's known — down to [title] when none of the structured
      * fields have landed yet (pre-completion, or a non-SVT source).
      */
+    /**
+     * True when the user explicitly declared this job's kind at submit time and the
+     * server filed it that way (`DeclaredCategory == Category`, both non-null). The
+     * placement is the user's own decision — never label it a guess.
+     */
+    val wasDeclared: Boolean
+        get() = declaredCategory != null && declaredCategory == category
+
+    /**
+     * True when the server classified this job on its own — a real category with no
+     * user declaration behind it. This is the only state in which calling the
+     * placement a *guess* is honest. Null category (unclassified/in-flight) is
+     * neither declared nor auto-detected.
+     */
+    val wasAutoDetected: Boolean
+        get() = declaredCategory == null && category != null
+
+    /**
+     * The single render gate for the "we guessed — tap to correct" affordance. The
+     * server's presence-of-object IS the boolean (it deliberately ships no separate
+     * flag), so this exists purely to name the intent at call sites rather than to
+     * add a second source of truth.
+     */
+    val needsCategoryReview: Boolean
+        get() = categoryAmbiguity != null
+
     val episodeLabel: String
         get() {
             val parts = mutableListOf<String>()

@@ -97,7 +97,7 @@ public sealed class NaiveMediaPlacerTests : IDisposable
             PreLaidOut = true,
         };
 
-        var placement = await _placer.PlaceAsync(result, staging, null, CancellationToken.None);
+        var placement = await _placer.PlaceAsync(result, staging, null, null, CancellationToken.None);
         return placement.FinalPaths;
     }
 
@@ -184,7 +184,7 @@ public sealed class NaiveMediaPlacerTests : IDisposable
                 PreLaidOut = true,
             };
 
-            results.Add((await _placer.PlaceAsync(result, staging, null, CancellationToken.None)).FinalPaths);
+            results.Add((await _placer.PlaceAsync(result, staging, null, null, CancellationToken.None)).FinalPaths);
         }
 
         // clip.mp4, clip (1).mp4, clip (2).mp4 — three distinct files, none clobbered, none thrown.
@@ -224,7 +224,7 @@ public sealed class NaiveMediaPlacerTests : IDisposable
             PreLaidOut = true,
         };
 
-        var placement = await _placer.PlaceAsync(result, staging, null, CancellationToken.None);
+        var placement = await _placer.PlaceAsync(result, staging, null, null, CancellationToken.None);
 
         var placed = Assert.Single(placement.FinalPaths);
         Assert.Equal(Path.Combine(targetDir, "movie (1).mp4"), placed);

@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import se.lohnn.jellyfetch.Formatters
 import se.lohnn.jellyfetch.R
+import se.lohnn.jellyfetch.api.ConvertTarget
 import se.lohnn.jellyfetch.api.Job
 import se.lohnn.jellyfetch.api.JobState
 import se.lohnn.jellyfetch.api.LibraryItem
@@ -68,6 +69,9 @@ fun JobDetailScreen(
     onBack: () -> Unit,
     onCopyError: (String) -> Unit,
     onFixMetadata: (LibraryItem) -> Unit,
+    onResolveAmbiguity: (ConvertTarget) -> Unit = {},
+    onConfirmCategoryGuess: () -> Unit = {},
+    onDismissResolutionMessage: () -> Unit = {},
 ) {
     Scaffold(
         topBar = {
@@ -121,6 +125,14 @@ fun JobDetailScreen(
             Formatters.timestamp(job.completedAt)?.let { DetailLine(stringResource(R.string.job_detail_completed, it)) }
 
             job.errorMessage?.takeIf { it.isNotBlank() }?.let { ErrorBlock(it, onCopyError) }
+
+            AmbiguityBlock(
+                job = job,
+                resolution = state.ambiguityResolution,
+                onResolve = onResolveAmbiguity,
+                onConfirm = onConfirmCategoryGuess,
+                onDismissMessage = onDismissResolutionMessage,
+            )
 
             if (job.finalPaths.isNotEmpty()) {
                 SectionTitle(stringResource(R.string.job_detail_final_paths_title))
@@ -177,6 +189,170 @@ private fun ErrorBlock(message: String, onCopyError: (String) -> Unit) {
         }
     }
 }
+
+/**
+ * The "we guessed — here's why, fix it in one tap" section.
+ *
+ * Renders NOTHING unless the server flagged the job, and nothing about it blocks:
+ * the files are already placed and playable. This is the detail-screen half of the
+ * badge on the dashboard row.
+ *
+ * Two things are rendered VERBATIM from the server and deliberately have no
+ * counterpart in `strings.xml`: [se.lohnn.jellyfetch.api.CategoryAmbiguity.summary]
+ * (a complete question, e.g. *"3 similarly-named video files numbered 001-003 —
+ * episodes of a series, or a numbered box set?"*) and its `evidence` lines. The
+ * classification vocabulary belongs to the backend that produced the evidence; a
+ * paraphrase here would drift from the files it describes and would have to be
+ * re-translated every time the detector learns a new case.
+ *
+ * The choice set comes from the server's `Alternatives` (best-first), falling back
+ * to every other kind when it sends none — an empty list must never leave the user
+ * with a complaint and no way to act on it. "That's right" is not decoration: it is
+ * the only thing that retires a *correct* guess, and without it a right answer
+ * badges forever, which is exactly the ambient noise that teaches people to stop
+ * reading badges.
+ */
+@Composable
+private fun AmbiguityBlock(
+    job: Job,
+    resolution: AmbiguityResolution,
+    onResolve: (ConvertTarget) -> Unit,
+    onConfirm: () -> Unit,
+    onDismissMessage: () -> Unit,
+) {
+    // A terminal message can outlive the ambiguity object (the refreshed job no
+    // longer carries it), so it is rendered even once the flag is gone.
+    val ambiguity = job.categoryAmbiguity
+    if (ambiguity == null) {
+        when (resolution) {
+            is AmbiguityResolution.Done -> ResolutionOutcome(resolution, onDismissMessage)
+            is AmbiguityResolution.Failed -> ResolutionOutcome(resolution, onDismissMessage)
+            else -> Unit
+        }
+        return
+    }
+
+    SectionTitle(stringResource(R.string.ambiguity_section_title))
+    Surface(color = JfTheme.colors.warningBg, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(Dimens.blockGap)) {
+            // Server-authored, verbatim. Never templated, never paraphrased.
+            Text(
+                text = ambiguity.summary,
+                style = MaterialTheme.typography.bodyMedium,
+                color = JfTheme.colors.warningText,
+            )
+
+            if (ambiguity.evidence.isNotEmpty()) {
+                Spacer(Modifier.height(Dimens.tightGap))
+                for (line in ambiguity.evidence) {
+                    Text(
+                        text = "\u2022 $line",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = JfTheme.colors.warningText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(Dimens.blockGap))
+            when (resolution) {
+                AmbiguityResolution.Working, AmbiguityResolution.Rescanning -> {
+                    // Files are moving on the server; a second command would race it.
+                    Text(
+                        text = stringResource(
+                            if (resolution == AmbiguityResolution.Rescanning) {
+                                R.string.ambiguity_rescanning
+                            } else {
+                                R.string.ambiguity_working
+                            },
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = JfTheme.colors.warningText,
+                    )
+                    Spacer(Modifier.height(Dimens.tightGap))
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+
+                else -> {
+                    Text(
+                        text = stringResource(R.string.ambiguity_choose_prompt),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = JfTheme.colors.warningText,
+                    )
+                    Spacer(Modifier.height(Dimens.tightGap))
+                    Row(horizontalArrangement = Arrangement.spacedBy(Dimens.tightGap)) {
+                        for (choice in ambiguity.resolutionChoices(job.category)) {
+                            OutlinedButton(onClick = { onResolve(choice) }) {
+                                Text(stringResource(choice.labelRes))
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(Dimens.tightGap))
+                    // The dismiss. Cheap on purpose — a correct guess must be
+                    // retirable in one tap or the marker becomes wallpaper.
+                    OutlinedButton(onClick = onConfirm) {
+                        Text(stringResource(R.string.ambiguity_confirm))
+                    }
+                }
+            }
+
+            if (resolution is AmbiguityResolution.Failed) {
+                Spacer(Modifier.height(Dimens.tightGap))
+                Text(
+                    text = resolution.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+    }
+}
+
+/** Terminal outcome banner, shown after the ambiguity itself has been cleared. */
+@Composable
+private fun ResolutionOutcome(resolution: AmbiguityResolution, onDismiss: () -> Unit) {
+    val (text, isError) = when (resolution) {
+        is AmbiguityResolution.Done -> resolution.message to false
+        is AmbiguityResolution.Failed -> resolution.message to true
+        else -> return
+    }
+    SectionTitle(stringResource(R.string.ambiguity_section_title))
+    Surface(
+        color = if (isError) JfTheme.colors.errorCalloutBg else JfTheme.colors.warningBg,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(Dimens.blockGap)) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (isError) JfTheme.colors.errorCalloutText else JfTheme.colors.warningText,
+            )
+            // A non-fatal source-cleanup problem. The re-file SUCCEEDED — showing this
+            // as an error would report a working outcome as a failure.
+            (resolution as? AmbiguityResolution.Done)?.warning?.takeIf { it.isNotBlank() }?.let {
+                Spacer(Modifier.height(Dimens.tightGap))
+                Text(
+                    text = stringResource(R.string.ambiguity_warning, it),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = JfTheme.colors.warningText,
+                )
+            }
+            Spacer(Modifier.height(Dimens.tightGap))
+            OutlinedButton(onClick = onDismiss) {
+                Text(stringResource(R.string.ambiguity_dismiss))
+            }
+        }
+    }
+}
+
+/** Button label for a correction choice. */
+private val ConvertTarget.labelRes: Int
+    get() = when (this) {
+        ConvertTarget.MOVIE -> R.string.category_movie
+        ConvertTarget.SERIES -> R.string.category_series
+        ConvertTarget.OTHER -> R.string.category_other
+    }
 
 @Composable
 private fun EpisodesBlock(job: Job) {

@@ -49,7 +49,7 @@ public sealed class DownloadsControllerTests : IDisposable
 
     private static DownloadsController ControllerFor(DownloadJobManager manager, byte[]? body = null, long? contentLength = null)
     {
-        var ctrl = new DownloadsController(manager);
+        var ctrl = new DownloadsController(manager, null!);
         var http = new DefaultHttpContext();
         if (body is not null)
         {
@@ -178,7 +178,7 @@ public sealed class DownloadsControllerTests : IDisposable
         var http = new DefaultHttpContext();
         http.Request.Body = new MemoryStream(big);
         // leave ContentLength null
-        var ctrl = new DownloadsController(manager)
+        var ctrl = new DownloadsController(manager, null!)
         {
             ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = http },
         };

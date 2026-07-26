@@ -96,21 +96,9 @@ public sealed class WebMediaDownloadHandler : IDownloadHandler
                         ?? url,
                 SourceUrl = url,
                 Category = request.CategoryHint,
-                HandlerPayload = SerializePayload(new HandlerPayload(tool, null)),
+                HandlerPayload = SerializePayload(new HandlerPayload(tool, null, null)),
             };
             return new ResolveResult { Items = new[] { single } };
-        }
-
-        var items = new List<DownloadItem>(classification.Entries.Count);
-        foreach (var entry in classification.Entries)
-        {
-            items.Add(new DownloadItem
-            {
-                Title = entry.Title ?? entry.Url,
-                SourceUrl = entry.Url,
-                Category = request.CategoryHint,
-                HandlerPayload = SerializePayload(new HandlerPayload(tool, entry.Ordinal)),
-            });
         }
 
         // Group/parent title. svtplay-dl's -A episode-list surface carries NO program title, so
@@ -123,14 +111,32 @@ public sealed class WebMediaDownloadHandler : IDownloadHandler
         //   (b) FALLBACK: the landing-page URL slug label (ASCII-folded) if the probe misses.
         // Never leave it as the raw URL. Exactly one extra probe per group (not per episode).
         var groupTitle = classification.ContainerTitle;
-        if (string.IsNullOrWhiteSpace(groupTitle) && tool == DownloadTool.SvtPlayDl && items.Count > 0)
+        if (string.IsNullOrWhiteSpace(groupTitle) && tool == DownloadTool.SvtPlayDl && classification.Entries.Count > 0)
         {
-            groupTitle = await ResolveSvtSeriesNameAsync(items[0].SourceUrl, cancellationToken).ConfigureAwait(false);
+            groupTitle = await ResolveSvtSeriesNameAsync(classification.Entries[0].Url, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         if (string.IsNullOrWhiteSpace(groupTitle))
         {
             groupTitle = SvtPlayDlIntrospector.TitleFromEpisodeUrl(url);
+        }
+
+        // The group title is recorded on EVERY CHILD's payload, not just the parent job. The core writes
+        // ResolveResult.GroupTitle to the parent's Title only, and the parent never downloads — so
+        // without this a child asked to be an episode has no idea what series it belongs to and would
+        // name the show after its own video title (N one-episode series instead of one N-episode
+        // series). The payload is handler-owned and persisted, so it survives retry/restart.
+        var items = new List<DownloadItem>(classification.Entries.Count);
+        foreach (var entry in classification.Entries)
+        {
+            items.Add(new DownloadItem
+            {
+                Title = entry.Title ?? entry.Url,
+                SourceUrl = entry.Url,
+                Category = request.CategoryHint,
+                HandlerPayload = SerializePayload(new HandlerPayload(tool, entry.Ordinal, groupTitle)),
+            });
         }
 
         return new ResolveResult { Items = items, GroupTitle = groupTitle };
@@ -199,10 +205,38 @@ public sealed class WebMediaDownloadHandler : IDownloadHandler
         var workDir = Path.Combine(stagingDirectory, "_work");
         Directory.CreateDirectory(workDir);
 
-        var meta = await ResolveMetadataAsync(tool, url, item, workDir, cancellationToken).ConfigureAwait(false);
-        if (meta.Category == MediaCategory.Series && meta.EpisodeNumber == null && payload.Ordinal is int ord)
+        var probed = await ResolveMetadataAsync(tool, url, item, workDir, cancellationToken).ConfigureAwait(false);
+        if (probed.Category == MediaCategory.Series && probed.EpisodeNumber == null && payload.Ordinal is int ord)
         {
-            meta.EpisodeNumber = ord;
+            probed.EpisodeNumber = ord;
+        }
+
+        // THE DECLARED-CATEGORY SEAM, LAYOUT HALF (contract #3). item.Category is stamped by the core
+        // after ResolveAsync from the user's CategoryHint, so a non-Auto value here is an authoritative
+        // DECLARATION that outranks everything the probe just concluded. Honouring it at the library
+        // ROOT alone was proven live to be half a fix — this backend returns PreLaidOut = true and the
+        // placer moves that tree VERBATIM (I-125), so a declared-Series download still arrived in the
+        // TV Shows library shaped like a movie folder. Reconciling HERE, before any path is computed,
+        // makes one metadata rewrite fix the directory tree, the filename, the NFO kind, and what the
+        // job reports — because all four are derived from this object.
+        var declared = item.Category;
+        var meta = MediaOrganizer.ApplyDeclaration(probed, declared, payload.GroupTitle, payload.Ordinal);
+
+        // Did the declaration OVERRULE the probe (as opposed to agreeing with it / being absent)? Only
+        // then must the NFO be regenerated: svtplay-dl's probe NFO describes the kind svtplay-dl
+        // believed, and Jellyfin's NFO reader outranks the filename we just chose.
+        var declarationOverrodeProbe = declared != MediaCategory.Auto && meta.Category != probed.Category;
+        if (declarationOverrodeProbe)
+        {
+            _logger.LogInformation(
+                "JellyFetch: user declared {Declared} for {Url}; overriding probe classification {Probed} " +
+                "and laying out as declared (series={Series} S{Season}E{Episode})",
+                declared,
+                url,
+                probed.Category,
+                meta.SeriesName,
+                meta.SeasonNumber,
+                meta.EpisodeNumber);
         }
 
         progress.Report(new JobProgress { Percent = 0, StatusText = "Downloading", Title = meta.Title });
@@ -217,7 +251,7 @@ public sealed class WebMediaDownloadHandler : IDownloadHandler
         }
 
         progress.Report(new JobProgress { Percent = 100, StatusText = "Organizing" });
-        var files = LayOut(workDir, stagingDirectory, meta);
+        var files = LayOut(workDir, stagingDirectory, meta, declarationOverrodeProbe);
 
         if (files.Count == 0)
         {
@@ -363,7 +397,7 @@ public sealed class WebMediaDownloadHandler : IDownloadHandler
 
     // ---- Layout (PreLaidOut) ----
 
-    private IReadOnlyList<string> LayOut(string workDir, string stagingRoot, MediaMetadata meta)
+    private IReadOnlyList<string> LayOut(string workDir, string stagingRoot, MediaMetadata meta, bool regenerateNfo)
     {
         var plan = _organizer.Plan(meta);
         var placed = new List<string>();
@@ -393,19 +427,29 @@ public sealed class WebMediaDownloadHandler : IDownloadHandler
         // provided over VERBATIM so the film doesn't lose that metadata in the re-root (I-118).
         // For a series episode svtplay-dl's <episodedetails> NFO is correct and rich — reuse it
         // verbatim (unchanged). For Other, reuse-if-present else generate (unchanged).
+        //
+        // The same re-root reasoning applies whenever the USER's declaration overruled the probe
+        // (regenerateNfo): svtplay-dl's NFO then describes the kind svtplay-dl believed, and its
+        // <episode> is absent or contradicts the SxxEyy we just put in the filename. Jellyfin's NFO
+        // reader outranks the filename, so reusing it would make Jellyfin disagree with the file we
+        // named. Regenerate for the declared kind, carrying plot/aired over verbatim.
         var existingNfo = FirstNfo(workDir);
         var nfoDest = Path.Combine(stagingRoot, ToOsPath(plan.NfoRelativePath()));
-        if (meta.Category == MediaCategory.Movie)
+        if (meta.Category == MediaCategory.Movie || regenerateNfo)
         {
             string? plot = null;
             string? aired = null;
             if (existingNfo != null)
             {
                 (plot, aired) = SvtPlayDlIntrospector.ReadNfoExtras(File.ReadAllText(existingNfo));
-                File.Delete(existingNfo); // don't leave the episodedetails probe NFO in staging
+                File.Delete(existingNfo); // don't leave the probe NFO of the wrong kind in staging
             }
 
-            WriteText(nfoDest, _organizer.BuildMovieNfo(meta, plot, aired));
+            WriteText(
+                nfoDest,
+                meta.Category == MediaCategory.Series
+                    ? _organizer.BuildEpisodeNfo(meta, plot, aired)
+                    : _organizer.BuildMovieNfo(meta, plot, aired));
         }
         else if (existingNfo != null)
         {
@@ -504,7 +548,18 @@ public sealed class WebMediaDownloadHandler : IDownloadHandler
 
     // ---- Payload ----
 
-    private sealed record HandlerPayload(DownloadTool Tool, int? Ordinal);
+    /// <summary>
+    /// Opaque handler-owned per-item state (persisted with the job).
+    /// <para><c>GroupTitle</c> is the resolve-time container name (playlist / SVT program) for a fan-out
+    /// child, null for a single submission. It is the SERIES NAME when the user declares a playlist to
+    /// be a series — the core writes <c>ResolveResult.GroupTitle</c> only to the parent job's Title, and
+    /// the parent never downloads, so the children have to carry it themselves.</para>
+    /// <para>Members are added APPEND-ONLY with nullable/defaulted types: System.Text.Json binds records
+    /// through their single constructor and leaves absent JSON members at their default, so payloads
+    /// persisted before a member existed keep deserializing (an in-flight job survives a plugin
+    /// upgrade). Never reorder or retype an existing member.</para>
+    /// </summary>
+    private sealed record HandlerPayload(DownloadTool Tool, int? Ordinal, string? GroupTitle = null);
 
     private static string SerializePayload(HandlerPayload payload) => JsonSerializer.Serialize(payload);
 
@@ -512,16 +567,16 @@ public sealed class WebMediaDownloadHandler : IDownloadHandler
     {
         if (string.IsNullOrWhiteSpace(json))
         {
-            return new HandlerPayload(DownloadTool.YtDlp, null);
+            return new HandlerPayload(DownloadTool.YtDlp, null, null);
         }
 
         try
         {
-            return JsonSerializer.Deserialize<HandlerPayload>(json) ?? new HandlerPayload(DownloadTool.YtDlp, null);
+            return JsonSerializer.Deserialize<HandlerPayload>(json) ?? new HandlerPayload(DownloadTool.YtDlp, null, null);
         }
         catch (JsonException)
         {
-            return new HandlerPayload(DownloadTool.YtDlp, null);
+            return new HandlerPayload(DownloadTool.YtDlp, null, null);
         }
     }
 
