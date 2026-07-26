@@ -425,6 +425,25 @@ Consequences for how you invoke them:
   will **false-pass on a stale binary** if the name predates your change. A live test against a
   stale build looks exactly like a real result; it has cost a full session. The script stages to a
   temp dir and verifies *before* swapping, so a failed check leaves the running server untouched.
+
+  **The script only checks the half that proves nothing.** It confirms the literal is *present in
+  the new build*; freshness is the half that matters, and it is **not** checked. Before trusting a
+  probe, grep the **currently-installed** DLL and confirm the literal is **absent**:
+
+  ```bash
+  strings -el /var/lib/jellyfin/data/plugins/JellyFetch/Jellyfetch.Plugin.dll | grep -cF -- "<probe>"
+  # 0 = genuinely fresh.  >0 = it would false-pass against the stale binary.
+  ```
+
+  The trap is that the most natural probe is the *subject* of your change, which is exactly the
+  string most likely to already exist. Adding `LibraryId` to one DTO looked like an ideal probe and
+  was already in the old binary 3× (UTF-16LE), because two sibling requests had carried that
+  property for months.
+
+  **Some correct changes add no new literal at all** — a DTO property, threading a parameter
+  through, doc comments, markdown. There is nothing to probe with, and reaching for a plausible
+  string is how you get a fictional result. Use the **version string** instead (bump it, then probe
+  it): it is guaranteed to differ between builds and is trivially checkable against the old DLL.
 - **`jellyfin-wait plugin JellyFetch` is not optional.** A plugin failing its ABI check is **skipped
   silently while the server stays perfectly healthy** — so "the server is up" proves nothing about
   your plugin being loaded.
