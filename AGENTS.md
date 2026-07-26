@@ -377,7 +377,70 @@ merged after a higher one still sorts newest-first. Both are covered by the loca
 
 Compiling proves nothing about a plugin that loads. Smoke test = run a real Jellyfin 10.11 server
 with the built plugin in `<data>/plugins/JellyFetch/` and hit `/Jellyfetch/Ping` with an API key.
-See README for the local run recipe. Report honestly what was verified live vs compile-only.
+Report honestly what was verified live vs compile-only.
+
+### Use the `jellyfin-*` wrappers — never hand-roll process management
+
+Three scripts are installed **on PATH** at `/usr/local/bin/` (there is no `bin/` in this repo, so
+grepping the tree for them finds nothing). Read their header comments; they document the traps in
+full. They exist because hand-rolled restarts have now wedged sessions across **two** work items.
+
+```bash
+jellyfin-restart                        # returns IMMEDIATELY; does not wait for readiness
+jellyfin-wait up [SECS]                 # bounded health poll (default 60)
+jellyfin-wait scan [SECS]               # waits for "Scan Media Library Completed" (default 300)
+jellyfin-wait plugin JellyFetch         # asserts the plugin actually LOADED
+jellyfin-install-plugin <zip> <Name> [literal]   # verify artefact → install → restart
+```
+
+Defaults: `JF_URL=http://127.0.0.1:8096`, log at `/tmp/jellyfin.log`, data `/var/lib/jellyfin/data`.
+
+**This failure disguises itself.** All three restart traps below produce a *normal graceful
+shutdown* in the log, so it reads as "the server crashed" when the truth is "my own command killed
+it" — and you go debugging the wrong system. If Jellyfin looks like it crashed, first check whether
+you killed it.
+
+1. `pkill -f /opt/jellyfin/jellyfin` matches the **agent's own command line** (the pattern appears
+   verbatim in the command being run) and kills the session mid-command. Use `pkill -x` (exact
+   process name) — `jellyfin-restart` does. Same hazard for any broad `pkill -f dotnet`, which also
+   takes out your own test run.
+2. The Bash tool kills the whole **process tree** on timeout, taking the daemon with it.
+   `setsid --fork` re-parents to PID 1 and breaks that lineage; plain `nohup … &` is **not** enough.
+3. Without `> log 2>&1 </dev/null` the tool waits on the inherited pipe even though the process is
+   detached, so the command hangs anyway.
+
+Consequences for how you invoke them:
+
+- Run `jellyfin-restart` and `jellyfin-wait` as **separate** Bash commands. Chaining them
+  reintroduces trap #2. Never add a `sleep`/`curl` poll to a launch command.
+- `jellyfin-wait scan` timing out is **not** failure. A refresh queues behind other scheduled tasks;
+  a scan was once observed completing ~6s after a 120s wait gave up. Re-run, or grep the log — do
+  not conclude your code is broken.
+
+### Two things that decide whether your live test means anything
+
+- **Always pass the third `literal` argument to `jellyfin-install-plugin`, and make it a fresh
+  string literal from your change** — never a method or class name. It greps the DLL with
+  `strings -el`: user string literals are UTF-16LE, whereas method/metadata *names* are UTF-8 and
+  will **false-pass on a stale binary** if the name predates your change. A live test against a
+  stale build looks exactly like a real result; it has cost a full session. The script stages to a
+  temp dir and verifies *before* swapping, so a failed check leaves the running server untouched.
+- **`jellyfin-wait plugin JellyFetch` is not optional.** A plugin failing its ABI check is **skipped
+  silently while the server stays perfectly healthy** — so "the server is up" proves nothing about
+  your plugin being loaded.
+
+### Disable metadata providers for any test of your own output
+
+If you are verifying that *our* code produces some value on disk, an enabled metadata provider can
+silently refill what your code drops and the test passes anyway — you measured the provider, not the
+plugin. A Movie→Series conversion once destroyed episode names on disk and the live test still
+passed for exactly this reason. Use **providers disabled** plus a **non-matchable series name**
+(e.g. `Qzzyx Grumblewood Chronicles`). The tell: if you cannot name which byte of your own output
+the assertion reads, you have a coincidence, not an oracle.
+
+Assert file survival by **content hash**, not `File.Exists` — and prove a fix by reproducing the
+**failure** in the same run, same inputs. "Safe after" alone is weak; "broken before AND safe after"
+is what settles it.
 
 ## Deployment runbook — directory permissions (self-hosted)
 
