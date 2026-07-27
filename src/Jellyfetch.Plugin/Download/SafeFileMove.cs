@@ -61,12 +61,38 @@ public sealed class FileCollisionException : IOException
 /// instead of being re-derived (and re-broken) per call site.
 ///
 /// <para><b>The bug this class exists to prevent.</b> <see cref="File.Move(string, string, bool)"/>
-/// with <c>overwrite: false</c> throws <see cref="IOException"/> for TWO unrelated reasons: a
+/// with <c>overwrite: false</c> can throw <see cref="IOException"/> for TWO unrelated reasons: a
 /// cross-device rename, and "the target already exists". Code that treats that single catch as "must
 /// be cross-device" and falls back to <c>File.Copy(…, overwrite: true)</c> silently DESTROYS the
 /// existing file. The two cases are told apart here by probing <see cref="File.Exists"/> on the
 /// target inside the catch — target present ⇒ collision (throw), target absent ⇒ genuine cross-device
 /// move (copy with <c>overwrite: false</c>, which can still only ever create, never clobber).</para>
+///
+/// <para><b>WHICH GUARD IS ACTUALLY LOAD-BEARING — read this before "simplifying" anything here.</b>
+/// The <c>catch</c> arm above is NOT what protects this deployment, and believing otherwise is the
+/// likeliest way to reintroduce the bug. Measured on .NET 9 / Linux (aarch64, WI-050 check 4):
+/// <c>File.Move</c> handles <c>EXDEV</c> <i>internally</i> and does <b>not</b> throw across a device
+/// boundary — a move from an overlayfs staging dir to an ext4 library root succeeded outright, and the
+/// runtime performed the copy itself. So on this platform the <c>File.Copy</c> "genuine cross-device"
+/// arm is unreachable, i.e. dead code, and 20 cross-device placements exercised none of it.</para>
+///
+/// <para>What actually makes "never overwrite" true here is (1) the <see cref="File.Exists"/>
+/// <b>pre-check</b> before the move, and (2) .NET's own <c>overwrite: false</c> semantics — verified
+/// adversarially: with a file already at the target, <c>File.Move(…, overwrite: false)</c> throws and
+/// the incumbent survives byte-identical, on the same device AND across devices. Do not remove or
+/// weaken the pre-check on the theory that the fallback below would catch it.</para>
+///
+/// <para><b>Keep the fallback anyway.</b> It is dead on .NET 9 / Linux, not dead everywhere: older
+/// runtimes and other platforms do surface <c>EXDEV</c> from <c>File.Move</c>, so it remains a correct
+/// portability fallback. Deleting it because coverage shows it never runs would remove a valid defence
+/// on the strength of one platform's behaviour.</para>
+///
+/// <para>What DOES reach the catch on this platform is the <b>collision</b> case — <c>File.Move</c>
+/// throws when the target exists. Given the pre-check runs first, that is only reachable when the
+/// target appears in the window between the pre-check and the move (a TOCTOU race); the
+/// <see cref="File.Exists"/> discriminator classifies it correctly and throws rather than copying.
+/// Note the historical bug was therefore even worse than its description suggests: on a modern runtime
+/// the ONLY way into that catch is the exact situation where a file is already there.</para>
 /// </summary>
 public static class SafeFileMove
 {
@@ -125,13 +151,19 @@ public static class SafeFileMove
         catch (IOException ex)
         {
             // Tell the two IOException causes apart instead of assuming "cross-device" (THE bug).
+            // On .NET 9/Linux this is the LIVE arm: File.Move throws here because the target exists,
+            // not because of EXDEV (the runtime handles that itself). Reached only via a TOCTOU race,
+            // since the pre-check above already handled the target-exists case.
             if (File.Exists(target))
             {
                 throw Collision(target, ex);
             }
 
-            // Genuine cross-device move: copy + delete. overwrite:false is load-bearing — the target
-            // provably does not exist right now, and if it appears in this instant we want the throw.
+            // Genuine cross-device move: copy + delete. UNREACHABLE on .NET 9/Linux (File.Move does not
+            // raise EXDEV there) — kept as a portability fallback for runtimes/platforms that do. See
+            // the class remarks: this is not the guard protecting this deployment.
+            // overwrite:false is load-bearing — the target provably does not exist right now, and if it
+            // appears in this instant we want the throw.
             try
             {
                 File.Copy(source, target, overwrite: false);

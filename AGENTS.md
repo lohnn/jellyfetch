@@ -91,6 +91,21 @@ parsing are different enough that a single shared placer would be a leaky abstra
 is well-tested in isolation. Adding a fourth source means one new backend that either lays out its
 own tree (`PreLaidOut=true`) or leans on the fallback — not touching the others.
 
+**One thing IS shared across all three: occupied-slot detection and routing policy** (`Media/`,
+owned by `jellyfin-plugin`). Whatever produced the tree, the placer asks the same question before
+moving anything — *is this `(season, episode)` slot already taken in the destination root?* — and
+applies the same answer: an unattended **download** reroutes the whole payload into a sibling
+`{Series} (2)` / `(3)` folder, while a user-initiated **re-file** refuses `400` and moves nothing
+(`docs/api.md` → "Occupied episode slots" for why the two dispositions differ).
+
+Read the boundary precisely, because it is narrow: **detection and routing policy are shared;
+layout is not.** What a file is *called* and which folders it sits in stay per-backend — that is
+the split above and it is not softening. The shared piece only decides *whether the destination is
+already claimed and where the payload goes instead*, which must be one implementation because a
+slot is a fact about a library root, not about the backend that happened to fill it: two backends
+disagreeing about occupancy is how the same episode gets written twice. Do not read this as licence
+to consolidate `MediaOrganizer`, `SeasonPackChildBuilder` and the fallback scheme.
+
 **Season-pack fan-out (`DownloadResult.Children`).** A multi-episode torrent resolves to one *group*
 parent job plus born-terminal `Completed` child rows, one per episode. torrent-engine emits each
 child with a **library-root-relative** `RelativePath` and per-episode metadata; the manager resolves
@@ -168,9 +183,18 @@ a loop index local to one call — see the ConvertType section of `docs/api.md` 
 | Path | Owner |
 |---|---|
 | repo root, `Plugin.cs`, `PluginServiceRegistrator.cs`, `Api/`, `Jobs/`, `Configuration/`, `Download/*.cs` (contract files + NaiveMediaPlacer), `docs/`, `build.sh`, `ci/` (release/merge/version scripts), `.github/workflows/plugin-ci.yml` + `plugin-release.yml`, packaging | **jellyfin-plugin** |
+| `src/Jellyfetch.Plugin/Media/` — shared media primitives (`EpisodeSlots.cs`, `OccupiedSlotRouting.cs`, `EpisodeNfoBody.cs`) | **jellyfin-plugin** |
 | `src/Jellyfetch.Plugin/Download/WebMedia/` | **media-downloader** |
 | `src/Jellyfetch.Plugin/Download/Torrents/` | **torrent-engine** |
 | `android/`, `.github/workflows/android-ci.yml` | **android-share** |
+
+> **`Media/` is CONSUMED BY EVERYONE, OWNED BY ONE.** `Api/`, `Download/`, `Download/WebMedia/` and
+> `Download/Torrents/` all call into it — reference it freely, but changes to it are `jellyfin-plugin`'s.
+> It holds cross-cutting policy (what counts as an occupied episode slot, where a rerouted download
+> goes), so a backend editing it to suit its own case silently changes the other two backends' behaviour.
+> This row exists because its absence already caused one ownership violation: an unlisted directory
+> reads as unowned, and the honest inference from a table that doesn't mention your file is "nobody
+> owns this", not "ask first". If you add a shared directory, add its row in the same change.
 
 Shared-file exceptions: backends each add **one registration line** in the marked section of
 `PluginServiceRegistrator.cs`, and may add their own `<PackageReference>` (e.g. MonoTorrent) to
