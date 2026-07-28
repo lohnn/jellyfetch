@@ -90,22 +90,70 @@ internal sealed class MediaOrganizer
             throw new ArgumentNullException(nameof(probed));
         }
 
-        // No declaration ⇒ identity. This is the common path and must not change by a byte.
+        // No declaration ⇒ the probe's own classification stands. The ONLY thing that may still be
+        // rewritten is an episode designator left inside the series NAME (see StripEpisodeDesignator);
+        // for everything else — every non-Series item, and every Series whose name is clean, which is
+        // effectively all real SVT/YouTube content — this is byte-for-byte the identity function.
         if (declared == MediaCategory.Auto)
         {
-            return probed;
+            return StripEpisodeDesignator(probed);
         }
 
         var probedCategory = Normalize(probed.Category);
         if (probedCategory == declared)
         {
             // The user confirmed what we detected; the probe's own richer metadata already fits.
-            return probed;
+            return StripEpisodeDesignator(probed);
         }
 
         return declared == MediaCategory.Series
             ? AsDeclaredSeries(probed, groupTitle, resolveOrdinal)
             : AsDeclaredTitled(probed, declared);
+    }
+
+    /// <summary>
+    /// Removes an <c>SxxEyy</c> episode designator from a Series item's SERIES NAME, and lets it
+    /// supply the season/episode the probe did not know.
+    ///
+    /// <para>A series folder name that still contains <c>S01E01</c> is not a cosmetic defect. Per
+    /// I-241 Jellyfin resolves series identity from the FOLDER, never the filename, so the folder is
+    /// the one name that cannot be recovered from — and per WI-050 the occupied-slot router buckets
+    /// collisions by exactly that folder name. Leaving the token in makes two episodes of one show
+    /// derive two different series names, so they land in two one-episode folders and NEVER collide:
+    /// the collision feature reads as working while never engaging. That is why this runs on the
+    /// no-declaration path too and not only where the declaration overrode the probe.</para>
+    ///
+    /// <para>Authority is unchanged by this: the designator only ever FILLS values the probe left
+    /// null. A real <c>&lt;episode&gt;</c> from svtplay-dl or a yt-dlp <c>episode_number</c> still
+    /// wins outright, as it always has.</para>
+    /// </summary>
+    /// <param name="meta">The metadata to normalize (never mutated).</param>
+    /// <returns>The same instance when there is nothing to strip, else a corrected copy.</returns>
+    private static MediaMetadata StripEpisodeDesignator(MediaMetadata meta)
+    {
+        if (Normalize(meta.Category) != MediaCategory.Series)
+        {
+            return meta;
+        }
+
+        // Exactly the expression PlanEpisode uses to pick the folder name, so what is cleaned here is
+        // precisely what ends up on disk and what OccupiedSlotRouting groups on (I-125: the router
+        // reads the staging-relative path built from this value, so both see one derived name).
+        var designator = EpisodeDesignator.Parse(meta.SeriesName ?? meta.Title);
+        if (designator?.SeriesName is not { Length: > 0 } cleaned)
+        {
+            return meta;
+        }
+
+        return new MediaMetadata
+        {
+            Category = meta.Category,
+            Title = meta.Title,
+            SeriesName = cleaned,
+            SeasonNumber = meta.SeasonNumber ?? designator.Season,
+            EpisodeNumber = meta.EpisodeNumber ?? designator.Episode,
+            Year = meta.Year,
+        };
     }
 
     /// <summary>
@@ -122,6 +170,17 @@ internal sealed class MediaOrganizer
         // the video. Plan() supplies "Unknown Series" if even that is blank.
         var seriesName = FirstNonBlank(probed.SeriesName, groupTitle, probed.Title);
 
+        // Whichever of those three won, it may still carry an SxxEyy designator — most reachably when
+        // it is probed.Title, because a declared-Series item the probe did NOT think was episodic is
+        // exactly the case where the only name we hold is a raw uploader/file title. Split it: the
+        // show name is what precedes the designator, the numbering is what the designator states.
+        // See EpisodeDesignator for why this rule is narrow and why the torrent parser is not reused.
+        var designator = EpisodeDesignator.Parse(seriesName);
+        if (designator?.SeriesName is { Length: > 0 } cleaned)
+        {
+            seriesName = cleaned;
+        }
+
         return new MediaMetadata
         {
             Category = MediaCategory.Series,
@@ -133,8 +192,19 @@ internal sealed class MediaOrganizer
 
             // SVT quirk (I-118, docs/api.md): <season> is sometimes the year. Preserved verbatim when
             // the probe had one; only the absent case falls back to season 1.
-            SeasonNumber = probed.SeasonNumber ?? 1,
-            EpisodeNumber = probed.EpisodeNumber ?? resolveOrdinal ?? 1,
+            //
+            // AUTHORITY ORDER, widened by one rung: probe → designator → resolve ordinal → floor. A
+            // designator outranks the ordinal because it is a STATED number while the ordinal is a
+            // position (live-observed to be YouTube's user-reorderable display order — see the
+            // remarks on ApplyDeclaration). It ranks below the probe for the same reason it always
+            // did: a real <episode> field beats text scraped from a title.
+            //
+            // This rung is why the reported defect was worse than it read. The live observation
+            // ("S01E01" → season 1, episode 1) looked like the token being parsed for numbering; it
+            // was the FLOOR below, which happens to equal S01E01. Nothing here read the token at all,
+            // so "Show S03E07" filed as S01E01 — wrong folder AND wrong numbers.
+            SeasonNumber = probed.SeasonNumber ?? designator?.Season ?? 1,
+            EpisodeNumber = probed.EpisodeNumber ?? designator?.Episode ?? resolveOrdinal ?? 1,
             Year = probed.Year,
         };
     }
