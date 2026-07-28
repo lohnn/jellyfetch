@@ -106,6 +106,17 @@ slot is a fact about a library root, not about the backend that happened to fill
 disagreeing about occupancy is how the same episode gets written twice. Do not read this as licence
 to consolidate `MediaOrganizer`, `SeasonPackChildBuilder` and the fallback scheme.
 
+**The shared side imposes exactly one requirement on the per-backend side: a derived series folder
+name must not contain an episode designator** (`Show S01E01/` → `Show/`). Two mechanisms depend on
+it — Jellyfin resolves series identity from the **folder**, never the filename (I-241), so that name
+is the one nothing downstream can recover from; and occupied-slot detection buckets collisions by
+exactly that folder name. Leave the token in and every episode of one show derives a *different*
+folder, so nothing ever collides and the routing above **silently never runs** — it reads as working
+while never engaging (that was WebMedia's real state before `EpisodeDesignator.cs`). Each backend
+enforces this in its own naming code (`WebMedia/EpisodeDesignator.cs`,
+`Torrents/ReleaseNameParser.cs`); the invariant transfers, the rule set does not — run your own
+input language through it before borrowing a parser (W-113).
+
 **Season-pack fan-out (`DownloadResult.Children`).** A multi-episode torrent resolves to one *group*
 parent job plus born-terminal `Completed` child rows, one per episode. torrent-engine emits each
 child with a **library-root-relative** `RelativePath` and per-episode metadata; the manager resolves
