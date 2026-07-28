@@ -91,6 +91,21 @@ parsing are different enough that a single shared placer would be a leaky abstra
 is well-tested in isolation. Adding a fourth source means one new backend that either lays out its
 own tree (`PreLaidOut=true`) or leans on the fallback — not touching the others.
 
+**One thing IS shared across all three: occupied-slot detection and routing policy** (`Media/`,
+owned by `jellyfin-plugin`). Whatever produced the tree, the placer asks the same question before
+moving anything — *is this `(season, episode)` slot already taken in the destination root?* — and
+applies the same answer: an unattended **download** reroutes the whole payload into a sibling
+`{Series} (2)` / `(3)` folder, while a user-initiated **re-file** refuses `400` and moves nothing
+(`docs/api.md` → "Occupied episode slots" for why the two dispositions differ).
+
+Read the boundary precisely, because it is narrow: **detection and routing policy are shared;
+layout is not.** What a file is *called* and which folders it sits in stay per-backend — that is
+the split above and it is not softening. The shared piece only decides *whether the destination is
+already claimed and where the payload goes instead*, which must be one implementation because a
+slot is a fact about a library root, not about the backend that happened to fill it: two backends
+disagreeing about occupancy is how the same episode gets written twice. Do not read this as licence
+to consolidate `MediaOrganizer`, `SeasonPackChildBuilder` and the fallback scheme.
+
 **Season-pack fan-out (`DownloadResult.Children`).** A multi-episode torrent resolves to one *group*
 parent job plus born-terminal `Completed` child rows, one per episode. torrent-engine emits each
 child with a **library-root-relative** `RelativePath` and per-episode metadata; the manager resolves
@@ -168,9 +183,18 @@ a loop index local to one call — see the ConvertType section of `docs/api.md` 
 | Path | Owner |
 |---|---|
 | repo root, `Plugin.cs`, `PluginServiceRegistrator.cs`, `Api/`, `Jobs/`, `Configuration/`, `Download/*.cs` (contract files + NaiveMediaPlacer), `docs/`, `build.sh`, `ci/` (release/merge/version scripts), `.github/workflows/plugin-ci.yml` + `plugin-release.yml`, packaging | **jellyfin-plugin** |
+| `src/Jellyfetch.Plugin/Media/` — shared media primitives (`EpisodeSlots.cs`, `OccupiedSlotRouting.cs`, `EpisodeNfoBody.cs`) | **jellyfin-plugin** |
 | `src/Jellyfetch.Plugin/Download/WebMedia/` | **media-downloader** |
 | `src/Jellyfetch.Plugin/Download/Torrents/` | **torrent-engine** |
 | `android/`, `.github/workflows/android-ci.yml` | **android-share** |
+
+> **`Media/` is CONSUMED BY EVERYONE, OWNED BY ONE.** `Api/`, `Download/`, `Download/WebMedia/` and
+> `Download/Torrents/` all call into it — reference it freely, but changes to it are `jellyfin-plugin`'s.
+> It holds cross-cutting policy (what counts as an occupied episode slot, where a rerouted download
+> goes), so a backend editing it to suit its own case silently changes the other two backends' behaviour.
+> This row exists because its absence already caused one ownership violation: an unlisted directory
+> reads as unowned, and the honest inference from a table that doesn't mention your file is "nobody
+> owns this", not "ask first". If you add a shared directory, add its row in the same change.
 
 Shared-file exceptions: backends each add **one registration line** in the marked section of
 `PluginServiceRegistrator.cs`, and may add their own `<PackageReference>` (e.g. MonoTorrent) to
@@ -377,7 +401,89 @@ merged after a higher one still sorts newest-first. Both are covered by the loca
 
 Compiling proves nothing about a plugin that loads. Smoke test = run a real Jellyfin 10.11 server
 with the built plugin in `<data>/plugins/JellyFetch/` and hit `/Jellyfetch/Ping` with an API key.
-See README for the local run recipe. Report honestly what was verified live vs compile-only.
+Report honestly what was verified live vs compile-only.
+
+### Use the `jellyfin-*` wrappers — never hand-roll process management
+
+Three scripts are installed **on PATH** at `/usr/local/bin/` (there is no `bin/` in this repo, so
+grepping the tree for them finds nothing). Read their header comments; they document the traps in
+full. They exist because hand-rolled restarts have now wedged sessions across **two** work items.
+
+```bash
+jellyfin-restart                        # returns IMMEDIATELY; does not wait for readiness
+jellyfin-wait up [SECS]                 # bounded health poll (default 60)
+jellyfin-wait scan [SECS]               # waits for "Scan Media Library Completed" (default 300)
+jellyfin-wait plugin JellyFetch         # asserts the plugin actually LOADED
+jellyfin-install-plugin <zip> <Name> [literal]   # verify artefact → install → restart
+```
+
+Defaults: `JF_URL=http://127.0.0.1:8096`, log at `/tmp/jellyfin.log`, data `/var/lib/jellyfin/data`.
+
+**This failure disguises itself.** All three restart traps below produce a *normal graceful
+shutdown* in the log, so it reads as "the server crashed" when the truth is "my own command killed
+it" — and you go debugging the wrong system. If Jellyfin looks like it crashed, first check whether
+you killed it.
+
+1. `pkill -f /opt/jellyfin/jellyfin` matches the **agent's own command line** (the pattern appears
+   verbatim in the command being run) and kills the session mid-command. Use `pkill -x` (exact
+   process name) — `jellyfin-restart` does. Same hazard for any broad `pkill -f dotnet`, which also
+   takes out your own test run.
+2. The Bash tool kills the whole **process tree** on timeout, taking the daemon with it.
+   `setsid --fork` re-parents to PID 1 and breaks that lineage; plain `nohup … &` is **not** enough.
+3. Without `> log 2>&1 </dev/null` the tool waits on the inherited pipe even though the process is
+   detached, so the command hangs anyway.
+
+Consequences for how you invoke them:
+
+- Run `jellyfin-restart` and `jellyfin-wait` as **separate** Bash commands. Chaining them
+  reintroduces trap #2. Never add a `sleep`/`curl` poll to a launch command.
+- `jellyfin-wait scan` timing out is **not** failure. A refresh queues behind other scheduled tasks;
+  a scan was once observed completing ~6s after a 120s wait gave up. Re-run, or grep the log — do
+  not conclude your code is broken.
+
+### Two things that decide whether your live test means anything
+
+- **Always pass the third `literal` argument to `jellyfin-install-plugin`, and make it a fresh
+  string literal from your change** — never a method or class name. It greps the DLL with
+  `strings -el`: user string literals are UTF-16LE, whereas method/metadata *names* are UTF-8 and
+  will **false-pass on a stale binary** if the name predates your change. A live test against a
+  stale build looks exactly like a real result; it has cost a full session. The script stages to a
+  temp dir and verifies *before* swapping, so a failed check leaves the running server untouched.
+
+  **The script only checks the half that proves nothing.** It confirms the literal is *present in
+  the new build*; freshness is the half that matters, and it is **not** checked. Before trusting a
+  probe, grep the **currently-installed** DLL and confirm the literal is **absent**:
+
+  ```bash
+  strings -el /var/lib/jellyfin/data/plugins/JellyFetch/Jellyfetch.Plugin.dll | grep -cF -- "<probe>"
+  # 0 = genuinely fresh.  >0 = it would false-pass against the stale binary.
+  ```
+
+  The trap is that the most natural probe is the *subject* of your change, which is exactly the
+  string most likely to already exist. Adding `LibraryId` to one DTO looked like an ideal probe and
+  was already in the old binary 3× (UTF-16LE), because two sibling requests had carried that
+  property for months.
+
+  **Some correct changes add no new literal at all** — a DTO property, threading a parameter
+  through, doc comments, markdown. There is nothing to probe with, and reaching for a plausible
+  string is how you get a fictional result. Use the **version string** instead (bump it, then probe
+  it): it is guaranteed to differ between builds and is trivially checkable against the old DLL.
+- **`jellyfin-wait plugin JellyFetch` is not optional.** A plugin failing its ABI check is **skipped
+  silently while the server stays perfectly healthy** — so "the server is up" proves nothing about
+  your plugin being loaded.
+
+### Disable metadata providers for any test of your own output
+
+If you are verifying that *our* code produces some value on disk, an enabled metadata provider can
+silently refill what your code drops and the test passes anyway — you measured the provider, not the
+plugin. A Movie→Series conversion once destroyed episode names on disk and the live test still
+passed for exactly this reason. Use **providers disabled** plus a **non-matchable series name**
+(e.g. `Qzzyx Grumblewood Chronicles`). The tell: if you cannot name which byte of your own output
+the assertion reads, you have a coincidence, not an oracle.
+
+Assert file survival by **content hash**, not `File.Exists` — and prove a fix by reproducing the
+**failure** in the same run, same inputs. "Safe after" alone is weak; "broken before AND safe after"
+is what settles it.
 
 ## Deployment runbook — directory permissions (self-hosted)
 

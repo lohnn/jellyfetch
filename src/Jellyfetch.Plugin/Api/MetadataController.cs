@@ -81,6 +81,31 @@ public class ConvertTypeRequest
     /// is what made every conversion restart at E01 and overwrite the previous episode.
     /// </summary>
     public int? Episode { get; set; }
+
+    /// <summary>
+    /// Gets or sets an explicit destination LIBRARY id (<c>VirtualFolderInfo.ItemId</c>, from
+    /// <c>GET /Jellyfetch/Libraries</c>). Optional. Null ⇒ the target category picks the root
+    /// (Series→the first tvshows library, Movie/Other→the first movies library, in Jellyfin's own
+    /// ordering). An explicit id SUPERSEDES that — the same precedence as at download time and as
+    /// <c>Reclassify</c>, so a correction can never land somewhere a fresh submission could not.
+    ///
+    /// <para>This field is what makes the occupied-slot refusal's third escape REAL. That refusal
+    /// (see <c>Media.OccupiedSlotRouting.DescribeRefusal</c>) tells the caller they may "retry with an
+    /// explicit LibraryId to keep this second version in another library" — advice this endpoint could
+    /// not honour until this field existed. It was verified live that sending <c>LibraryId</c> here
+    /// previously produced HTTP 202 with the value SILENTLY DISCARDED (ASP.NET drops unknown JSON
+    /// properties) and the item filed into the default root: a success response that quietly overrode a
+    /// stated intent, which is exactly the outcome the refusal exists to prevent. The escape had no
+    /// workaround either — <c>ChangeLibrary</c> keeps the item's KIND, and <c>ConvertType</c> re-resolved
+    /// the root by category, so no sequence of existing calls could land a converted-to-Series item in a
+    /// non-default tvshows library.</para>
+    ///
+    /// <para>Deliberately NOT validated against <see cref="TargetType"/>: an explicit id is taken at
+    /// face value, exactly as <c>Reclassify</c> and download-time placement take it. The user naming a
+    /// library IS the authority — the same principle that makes a declaration beat a guess everywhere
+    /// else in this API. An id that matches no library is rejected with a specific error.</para>
+    /// </summary>
+    public string? LibraryId { get; set; }
 }
 
 /// <summary>Request body for POST /Jellyfetch/Metadata/Items/{itemId}/ChangeLibrary.</summary>
@@ -331,7 +356,12 @@ public class MetadataController : ControllerBase
         };
 
         var result = await _library
-            .ConvertTypeAsync(itemId, targetCategory!.Value, cancellationToken, declaration.IsEmpty ? null : declaration)
+            .ConvertTypeAsync(
+                itemId,
+                targetCategory!.Value,
+                cancellationToken,
+                declaration.IsEmpty ? null : declaration,
+                request.LibraryId)
             .ConfigureAwait(false);
 
         return MapConvertResult(result);

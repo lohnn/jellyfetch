@@ -373,12 +373,21 @@ public sealed class LibraryMetadataService
     /// ordinal-only file names are irreducibly ambiguous, so the user's statement is the authority.
     /// Ignored for →Movie/Other conversions.
     /// </param>
+    /// <param name="libraryId">
+    /// Optional explicit destination library id; null ⇒ the target category picks the root. An explicit
+    /// id SUPERSEDES category-driven selection, the same precedence <see cref="ReclassifyJobAsync"/> and
+    /// download-time placement use. This parameter is what makes the occupied-slot refusal's third
+    /// escape ("retry with an explicit LibraryId") reachable on this path — see
+    /// <see cref="ConvertTypeRequest.LibraryId"/> for why no combination of existing calls substituted
+    /// for it.
+    /// </param>
     /// <returns>The conversion outcome.</returns>
     public Task<ConvertTypeResult> ConvertTypeAsync(
         Guid itemId,
         MediaCategory targetCategory,
         CancellationToken cancellationToken,
-        SeriesDeclaration? declaration = null)
+        SeriesDeclaration? declaration = null,
+        string? libraryId = null)
     {
         var item = _libraryManager.GetItemById(itemId);
         if (item is null)
@@ -402,9 +411,14 @@ public sealed class LibraryMetadataService
             return Task.FromResult(ConvertTypeResult.Rejected($"Item is already a {currentKind}."));
         }
 
-        // Resolve the destination root from the user's Jellyfin libraries by category (Series→tvshows,
-        // Movie/Other→movies), read live (W-065). Returns an error when no such library exists.
-        var (targetRoot, rootError) = _rootResolver.Resolve(null, targetCategory);
+        // Resolve the destination root from the user's Jellyfin libraries, read live (W-065). An
+        // explicit library id supersedes category-driven selection (Series→tvshows, Movie/Other→movies)
+        // — byte-for-byte the same precedence as ReclassifyJobAsync and download-time placement, so the
+        // two correction paths cannot drift apart in what they accept. Returns a specific error when the
+        // id matches no library, or when no library of the needed type exists.
+        var (targetRoot, rootError) = string.IsNullOrWhiteSpace(libraryId)
+            ? _rootResolver.Resolve(null, targetCategory)
+            : _rootResolver.ResolveById(libraryId!.Trim());
         if (rootError is not null)
         {
             return Task.FromResult(ConvertTypeResult.Rejected(rootError));
@@ -1572,11 +1586,12 @@ internal static class TypeConversionLayout
 
             if (FindEpisodeSlotHolder(SeasonDir(itemDir, season), episode) is { } holder)
             {
+                // The REFUSE half of the shared occupied-slot policy. The download placer REROUTES on
+                // this same condition; a user-initiated re-file refuses instead, and the reasoning for
+                // the asymmetry — plus this message — lives in Media.OccupiedSlotRouting so the two
+                // dispositions stay one policy rather than drifting into two. Do not inline the text.
                 throw new FileCollisionException(
-                    $"Episode S{season:D2}E{episode:D2} of '{series}' already exists at '{holder}'. "
-                    + "JellyFetch refused to overwrite it and moved NOTHING. If this file is a different "
-                    + "episode, retry with an explicit Season/Episode; if it is the same one, it is "
-                    + "already in the library.",
+                    Media.OccupiedSlotRouting.DescribeRefusal(series, season, episode, holder),
                     holder);
             }
 
@@ -1610,7 +1625,7 @@ internal static class TypeConversionLayout
         var highest = 0;
         foreach (var file in Directory.EnumerateFiles(seasonDir))
         {
-            if (!_ghostMediaExtensions.Contains(Path.GetExtension(file)))
+            if (!Media.EpisodeSlots.IsMediaFile(file))
             {
                 continue;
             }
@@ -1639,29 +1654,17 @@ internal static class TypeConversionLayout
     /// <param name="seasonDir">The destination season directory (may not exist).</param>
     /// <param name="episode">The episode number to test.</param>
     /// <returns>The occupying file's path, or null.</returns>
+    /// <remarks>
+    /// Delegates to <see cref="Media.EpisodeSlots.FindHolder"/>, which is now the single implementation
+    /// of "is this episode slot taken" for ALL THREE paths that need it — this move/convert path, the
+    /// download placer (<c>NaiveMediaPlacer</c>), and the season-pack child builder. The rule used to
+    /// live only here while the placer judged occupancy by path existence, which is precisely how a
+    /// second encode (or a library laid out by an older build) could land beside an existing episode.
+    /// Behaviour is unchanged: the shared type uses the same media-extension set and the same
+    /// <see cref="EpisodeOrdinal"/> parser this method always used.
+    /// </remarks>
     public static string? FindEpisodeSlotHolder(string seasonDir, int episode)
-    {
-        if (!Directory.Exists(seasonDir))
-        {
-            return null;
-        }
-
-        foreach (var file in Directory.EnumerateFiles(seasonDir))
-        {
-            if (!_ghostMediaExtensions.Contains(Path.GetExtension(file)))
-            {
-                continue;
-            }
-
-            if (EpisodeOrdinal.TryParse(Path.GetFileNameWithoutExtension(file), out _, out var existing)
-                && existing == episode)
-            {
-                return file;
-            }
-        }
-
-        return null;
-    }
+        => Media.EpisodeSlots.FindHolder(seasonDir, episode);
 
     /// <summary>
     /// Executes a validated (source → target) plan with <see cref="FileCollisionPolicy.Fail"/>, so a
@@ -1748,7 +1751,7 @@ internal static class TypeConversionLayout
         {
             foreach (var file in Directory.EnumerateFiles(sourceContainer!))
             {
-                if (_ghostMediaExtensions.Contains(Path.GetExtension(file)))
+                if (Media.EpisodeSlots.IsMediaFile(file))
                 {
                     siblingVideos++;
                     if (siblingVideos > 1)
@@ -1867,12 +1870,6 @@ internal static class TypeConversionLayout
         return np.StartsWith(nr + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>Media file extensions that BLOCK ghost-folder removal — any remaining one means the folder is NOT empty of media.</summary>
-    private static readonly HashSet<string> _ghostMediaExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".flv", ".webm", ".ts", ".m2ts", ".mpg", ".mpeg", ".vob",
-    };
-
     /// <summary>
     /// The decision + delete for the source ghost-folder cleanup after a cross-library / convert-type
     /// move (WI-004 / W-066 trap 1), factored PURE so it is unit-testable with real temp dirs — the
@@ -1947,7 +1944,7 @@ internal static class TypeConversionLayout
     {
         foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
         {
-            if (_ghostMediaExtensions.Contains(Path.GetExtension(file)))
+            if (Media.EpisodeSlots.IsMediaFile(file))
             {
                 return true;
             }

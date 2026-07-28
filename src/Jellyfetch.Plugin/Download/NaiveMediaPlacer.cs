@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfetch.Plugin.Media;
 
 namespace Jellyfetch.Plugin.Download;
 
@@ -75,11 +76,35 @@ public class NaiveMediaPlacer : IMediaPlacer
 
         if (result.PreLaidOut)
         {
+            var relatives = result.Files.ToDictionary(f => f, f => Path.GetRelativePath(stagingDirectory, f), StringComparer.Ordinal);
+
+            // OCCUPIED-SLOT ROUTING. Decided ONCE for the whole download, before anything moves, so a
+            // payload can never be split across two destinations (see OccupiedSlotRouting for why the
+            // unit is the download and why this deliberately does not try to identify "alternates").
+            // An empty map — the common case — makes every line below behave exactly as it always did.
+            var rewrites = OccupiedSlotRouting.PlanRerouting(root, relatives.Values);
+
+            // W-106's other half, applied: a change to a generated name must be re-checked against
+            // EVERY invariant keyed on that name. DownloadResult.Children carry LIBRARY-ROOT-RELATIVE
+            // paths that the job manager resolves with Path.Combine(LibraryRootUsed, RelativePath)
+            // AFTER this move. Renaming the series folder without rewriting them would leave every
+            // child of a season pack pointing into the INCUMBENT's folder — i.e. child jobs claiming
+            // another download's files. They are rewritten here, in the same function that renames the
+            // folder, precisely so the two cannot drift apart: a separate map returned for someone else
+            // to apply is a contract that can be silently not-read (I-236), and this repo has already
+            // produced four bugs of the "fixed in one path, not the other" shape.
+            if (rewrites.Count > 0 && result.Children is { Count: > 0 } children)
+            {
+                foreach (var child in children)
+                {
+                    child.RelativePath = OccupiedSlotRouting.ApplyRewrite(child.RelativePath, rewrites);
+                }
+            }
+
             foreach (var file in result.Files)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var relative = Path.GetRelativePath(stagingDirectory, file);
-                var target = Path.Combine(root, relative);
+                var target = Path.Combine(root, OccupiedSlotRouting.ApplyRewrite(relatives[file], rewrites));
                 var placed = MoveFile(file, target);
                 if (placed is not null)
                 {
