@@ -134,6 +134,8 @@ fun JobDetailScreen(
                 onDismissMessage = onDismissResolutionMessage,
             )
 
+            FileFactsBlock(job)
+
             if (job.finalPaths.isNotEmpty()) {
                 SectionTitle(stringResource(R.string.job_detail_final_paths_title))
                 for (path in job.finalPaths) PathLine(path)
@@ -174,6 +176,25 @@ private fun ProgressBlock(job: Job) {
             LinearProgressIndicator(progress = { 1f }, modifier = Modifier.fillMaxWidth())
         }
     }
+}
+
+/**
+ * Actual on-disk facts about the primary downloaded media file: its size and total play
+ * time, measured by the server at completion (a real stat + ffprobe, never a Jellyfin guess
+ * or a source-page estimate). Both values arrive nullable — null means UNKNOWN (in-progress,
+ * missing/unreadable file, or a failed probe), NOT zero — and a missing value renders
+ * nothing rather than a fake "0 B" / "0 min". When neither is known the whole section is
+ * omitted, so an in-progress job shows no empty "File" heading.
+ */
+@Composable
+private fun FileFactsBlock(job: Job) {
+    val size = Formatters.fileSize(job.mediaSizeBytes)
+    val duration = Formatters.duration(job.mediaDurationSeconds)
+    if (size == null && duration == null) return
+
+    SectionTitle(stringResource(R.string.job_detail_file_title))
+    size?.let { DetailLine(stringResource(R.string.job_detail_file_size, it)) }
+    duration?.let { DetailLine(stringResource(R.string.job_detail_file_duration, it)) }
 }
 
 @Composable

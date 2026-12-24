@@ -735,6 +735,19 @@ data class Job(
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
     val episodeTitle: String? = null,
+    /**
+     * ACTUAL on-disk size in bytes of the primary downloaded media file, measured by the
+     * server at completion (a real file stat, not a Jellyfin guess). Additive/optional:
+     * absent on an older server, and null while in-progress or when the file is missing —
+     * which is NOT zero. Render nothing for null; only show a size when this is present.
+     */
+    val mediaSizeBytes: Long? = null,
+    /**
+     * ACTUAL total play time in seconds of the same primary file, measured by the server
+     * at completion via ffprobe. Null when unknown (in-progress, missing file, no ffprobe,
+     * probe failure) — never a fake zero. Additive/optional like [mediaSizeBytes].
+     */
+    val mediaDurationSeconds: Long? = null,
 ) : java.io.Serializable {
     /**
      * Best-effort per-episode label. Suggested format from jellyfin-plugin:
