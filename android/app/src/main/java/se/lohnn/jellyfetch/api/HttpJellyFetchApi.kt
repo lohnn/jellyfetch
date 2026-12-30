@@ -814,5 +814,10 @@ internal fun parseJob(o: JSONObject): Job {
         // server) or JSON-null (an Auto submission, the common case) ⇒ null.
         declaredCategory = parseJobCategory(o.optStringOrNull("DeclaredCategory")),
         categoryAmbiguity = parseCategoryAmbiguity(o.optJSONObject("CategoryAmbiguity")),
+        // Measured file facts (jellyfin-plugin, 2026-12-24): additive/optional. Absent or
+        // JSON-null ⇒ null (unknown), never coerced to 0 — an old server or an in-progress
+        // job must render no size/duration line at all.
+        mediaSizeBytes = if (o.has("MediaSizeBytes") && !o.isNull("MediaSizeBytes")) o.getLong("MediaSizeBytes") else null,
+        mediaDurationSeconds = if (o.has("MediaDurationSeconds") && !o.isNull("MediaDurationSeconds")) o.getLong("MediaDurationSeconds") else null,
     )
 }

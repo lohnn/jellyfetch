@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfetch.Plugin.Api;
 using Jellyfetch.Plugin.Configuration;
 using Jellyfetch.Plugin.Download;
 using MediaBrowser.Controller.Library;
@@ -308,9 +309,36 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
             child.DeclaredCategory = normalized;
             child.CategoryAmbiguity = null;
             child.FinalPaths = new List<string>();
+            // The child's path is gone after a whole-set re-file, so its measured facts describe a
+            // file it no longer points at — drop them with the path rather than leave stale numbers.
+            child.MediaSizeBytes = null;
+            child.MediaDurationSeconds = null;
             Touch(child);
         }
 
+        Touch(job);
+        Persist(force: true);
+        return job;
+    }
+
+    /// <summary>
+    /// Re-measures the job's media facts after its files have MOVED (a Reclassify re-file). Kept
+    /// public and separate from <see cref="ApplyReclassification"/> so the synchronous reclassify
+    /// path stays synchronous: the caller awaits the (bounded) measurement and then persists. A
+    /// re-file that left the very same primary file in place simply reproduces the same values.
+    /// </summary>
+    /// <param name="id">Job id.</param>
+    /// <param name="ct">Cancellation.</param>
+    /// <returns>The updated job, or null when unknown.</returns>
+    public async Task<DownloadJob?> RefreshMediaFactsAsync(Guid id, CancellationToken ct)
+    {
+        var job = GetJob(id);
+        if (job is null)
+        {
+            return null;
+        }
+
+        await ApplyMediaFactsAsync(job, ct).ConfigureAwait(false);
         Touch(job);
         Persist(force: true);
         return job;
@@ -690,7 +718,7 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
                 // let the parent become an aggregating group. No child re-runs ExecuteAsync.
                 if (result.Children is { Count: > 1 } childSpecs)
                 {
-                    MaterializeCompletedChildren(job, childSpecs, placement.LibraryRootUsed);
+                    await MaterializeCompletedChildrenAsync(job, childSpecs, placement.LibraryRootUsed, ct).ConfigureAwait(false);
                 }
                 else
                 {
@@ -710,6 +738,13 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
                     job.SeasonNumber = meta.SeasonNumber;
                     job.EpisodeNumber = meta.EpisodeNumber;
                     job.EpisodeTitle = NullIfNa(meta.Title);
+
+                    // Measured facts for the primary media file (size from stat, duration from ffprobe),
+                    // captured at the SAME completion boundary as Category/FinalPaths — so a client
+                    // polling the job never observes Completed with facts half-populated, and the detail
+                    // endpoint never re-probes. Bounded: the probe has its own short timeout and never
+                    // throws; a failed probe leaves the duration null (never 0) and completion proceeds.
+                    await ApplyMediaFactsAsync(job, ct).ConfigureAwait(false);
 
                     job.State = JobState.Completed;
                     job.Percent = 100;
@@ -792,7 +827,7 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
     /// Each child's library-relative <see cref="DownloadChild.RelativePath"/> is resolved against the
     /// placement's library root (the handler cannot know the root at ExecuteAsync time).
     /// </summary>
-    private void MaterializeCompletedChildren(DownloadJob parent, IReadOnlyList<DownloadChild> specs, string? libraryRoot)
+    private async Task MaterializeCompletedChildrenAsync(DownloadJob parent, IReadOnlyList<DownloadChild> specs, string? libraryRoot, CancellationToken ct)
     {
         parent.IsGroup = true;
         parent.Item = null; // a group parent is an aggregator, not a downloadable item
@@ -824,6 +859,9 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
                 EpisodeTitle = NullIfNa(meta.Title),
                 CompletedAt = now,
             };
+
+            // Each child is its own episode FILE — measure that file so its detail row is truthful too.
+            await ApplyMediaFactsAsync(child, ct).ConfigureAwait(false);
             _jobs[child.Id] = child;
 
             try
@@ -837,6 +875,30 @@ public sealed class DownloadJobManager : IHostedService, IDisposable
         }
 
         RecomputeGroupState(parent);
+    }
+
+    /// <summary>
+    /// Measures the actual on-disk size and play time of the job's primary media file and stores
+    /// them on the job. Facts are persisted once, at completion; nothing calls this on a read path.
+    /// Never throws — a missing file, an unreadable path, or an absent/failing ffprobe leaves the
+    /// corresponding field null (unknown), never a fabricated zero.
+    /// </summary>
+    /// <param name="job">The job whose <see cref="DownloadJob.FinalPaths"/> should be measured.</param>
+    /// <param name="ct">Cancellation.</param>
+    /// <returns>The measurement task; always completes.</returns>
+    private async Task ApplyMediaFactsAsync(DownloadJob job, CancellationToken ct)
+    {
+        try
+        {
+            var facts = await MediaFileFacts.MeasureAsync(job.FinalPaths, cancellationToken: ct).ConfigureAwait(false);
+            job.MediaSizeBytes = facts.SizeBytes;
+            job.MediaDurationSeconds = facts.DurationSeconds;
+        }
+        catch (Exception ex)
+        {
+            // Facts are a nicety on the details screen; they must never fail a completed download.
+            _logger.LogWarning(ex, "JellyFetch: could not measure media facts for job {Id}", job.Id);
+        }
     }
 
     private void RecomputeGroupState(DownloadJob parent)

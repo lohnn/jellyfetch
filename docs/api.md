@@ -65,6 +65,8 @@ is sufficient on its own. Unauthenticated → `401`; non-elevated user token →
   "SeasonNumber": null,
   "EpisodeNumber": null,
   "EpisodeTitle": null,
+  "MediaSizeBytes": null,
+  "MediaDurationSeconds": null,
   "CreatedAt": "2026-07-02T16:30:00+00:00",
   "UpdatedAt": "2026-07-02T16:31:12+00:00",
   "CompletedAt": null,
@@ -96,6 +98,8 @@ is sufficient on its own. Unauthenticated → `401`; non-elevated user token →
 | `SeasonNumber` | number \| null | Season number when known. **SVT quirk:** for SVT content this carries the **YEAR** (e.g. `2024`) — that's how SVT dates its shows; render it verbatim, do not treat as a 1-based season. |
 | `EpisodeNumber` | number \| null | Episode number within the season (e.g. `2`). Null when unknown. |
 | `EpisodeTitle` | string \| null | Episode title (e.g. `"Avsnitt 2"`). Null when unknown. Distinct from `Title` (which is the best-known display title and may equal this). |
+| `MediaSizeBytes` | number \| null | **Measured** on-disk size, in bytes, of the primary downloaded media file — the largest media payload among `FinalPaths` (by extension, shared `EpisodeSlots.IsMediaFile` list; falls back to the first path when none carries a media extension). A real file stat taken **once at completion**, not a Jellyfin guess or a source-page estimate — and never re-measured per request. **Additive/optional — tolerate `null`/absent.** Null means UNKNOWN: in-progress (no final paths yet), missing/unreadable file, or a job from before this field existed. Null is NOT zero: render nothing when null; a genuine empty file reports `0`. On a re-file (`Reclassify`) that moves the files, the value is re-measured at the new paths. |
+| `MediaDurationSeconds` | number \| null | **Measured** total play time, in whole seconds, of the same primary media file as `MediaSizeBytes`, from `ffprobe` container duration at completion (rounded to the nearest second; a 5s bounded probe). **Additive/optional — tolerate `null`/absent.** Null means UNKNOWN: missing/unreadable file, ffprobe not installed, probe timeout, or unparseable output — never a fake `0`. Like size, null after a re-file that could not be measured at the new path. |
 | `CreatedAt` / `UpdatedAt` / `CompletedAt` | ISO 8601 | `CompletedAt` set on any terminal state. |
 | `ChildCount` | number | Number of child jobs (0 for non-groups). |
 | `Children` | Job[] \| null | Only populated by the **detail** endpoint. |

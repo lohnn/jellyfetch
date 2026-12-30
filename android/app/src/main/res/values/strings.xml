@@ -83,6 +83,9 @@
     <string name="job_detail_error_title">Error</string>
     <string name="job_detail_copy_error">Copy</string>
     <string name="job_detail_error_copied">Error message copied</string>
+    <string name="job_detail_file_title">File</string>
+    <string name="job_detail_file_size">Size: %1$s</string>
+    <string name="job_detail_file_duration">Duration: %1$s</string>
     <string name="job_detail_final_paths_title">File locations</string>
     <string name="job_detail_source_url">Source: %1$s</string>
     <string name="job_detail_created">Created %1$s</string>

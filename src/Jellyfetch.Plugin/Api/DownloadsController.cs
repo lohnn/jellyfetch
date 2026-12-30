@@ -376,6 +376,9 @@ public class DownloadsController : ControllerBase
             // Only record the correction once the files have actually moved — a rejected re-file must
             // leave the job exactly as it was, marker included.
             _manager.ApplyReclassification(id, category.Value, result.Dto.MovedPaths);
+            // The files moved, so the previously measured facts may describe the old location. Re-measure
+            // the primary file at its new path (bounded; a miss leaves the facts null, never stale).
+            await _manager.RefreshMediaFactsAsync(id, cancellationToken).ConfigureAwait(false);
         }
 
         return result.Outcome switch

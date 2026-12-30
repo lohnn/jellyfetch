@@ -146,6 +146,28 @@ public class DownloadJob
     /// <summary>Gets or sets the episode title, when known (e.g. "Avsnitt 2").</summary>
     public string? EpisodeTitle { get; set; }
 
+    /// <summary>
+    /// Gets or sets the measured on-disk size, in bytes, of the PRIMARY media file among
+    /// <see cref="FinalPaths"/> — the largest media payload. Measured with a stat at the
+    /// Processing→Completed transition (see <c>Api/MediaFileFacts</c>), not inferred from Jellyfin
+    /// metadata or the source page, and NEVER re-measured on a detail request.
+    ///
+    /// <para>Null means unknown (in-progress job, missing/unreadable file, or a job from before this
+    /// field existed) — never a stand-in for zero. A real zero-byte file reports <c>0</c>; clients
+    /// must render null as "nothing" and only show a size when the value is present. Additive/POCO —
+    /// round-trips through the job store. Surfaced on the wire as JobDto.MediaSizeBytes.</para>
+    /// </summary>
+    public long? MediaSizeBytes { get; set; }
+
+    /// <summary>
+    /// Gets or sets the measured total play time, in seconds, of the same primary media file as
+    /// <see cref="MediaSizeBytes"/> (ffprobe container duration, rounded to whole seconds), measured
+    /// once at completion. Null means unknown — the file is missing/unreadable, ffprobe is not
+    /// installed, timed out, or its output was unparseable. Never a fake zero. Additive/POCO —
+    /// round-trips through the job store. Surfaced on the wire as JobDto.MediaDurationSeconds.</para>
+    /// </summary>
+    public long? MediaDurationSeconds { get; set; }
+
     /// <summary>Gets or sets the creation timestamp (UTC).</summary>
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 

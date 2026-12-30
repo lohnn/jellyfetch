@@ -159,6 +159,25 @@ public class JobDto
     /// <summary>Gets or sets the episode title, when known (e.g. "Avsnitt 2").</summary>
     public string? EpisodeTitle { get; set; }
 
+    /// <summary>
+    /// Gets or sets the ACTUAL on-disk size, in bytes, of the primary downloaded media file (the
+    /// largest media payload among <see cref="FinalPaths"/>). Measured once at completion via a file
+    /// stat — not a Jellyfin guess or a source-page estimate — and never re-measured per request.
+    /// Null means unknown (in-progress job, missing/unreadable file, or a job from before this field
+    /// existed) and MUST NOT be rendered as 0; a genuine empty file reports 0. Additive and optional —
+    /// clients must tolerate null/absent. See docs/api.md.
+    /// </summary>
+    public long? MediaSizeBytes { get; set; }
+
+    /// <summary>
+    /// Gets or sets the ACTUAL total play time, in whole seconds, of the same primary media file as
+    /// <see cref="MediaSizeBytes"/>, measured once at completion with ffprobe (container duration).
+    /// Null means unknown — missing/unreadable file, ffprobe not installed, probe timeout, or
+    /// unparseable output — and MUST NOT be rendered as 0. Additive and optional — tolerate
+    /// null/absent. See docs/api.md.
+    /// </summary>
+    public long? MediaDurationSeconds { get; set; }
+
     /// <summary>Gets or sets the creation timestamp (UTC, ISO 8601).</summary>
     public DateTimeOffset CreatedAt { get; set; }
 
@@ -203,6 +222,8 @@ public class JobDto
         SeasonNumber = job.SeasonNumber,
         EpisodeNumber = job.EpisodeNumber,
         EpisodeTitle = job.EpisodeTitle,
+        MediaSizeBytes = job.MediaSizeBytes,
+        MediaDurationSeconds = job.MediaDurationSeconds,
         CreatedAt = job.CreatedAt,
         UpdatedAt = job.UpdatedAt,
         CompletedAt = job.CompletedAt,

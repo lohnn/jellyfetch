@@ -44,6 +44,8 @@ public sealed class JobStoreTests : IDisposable
             EpisodeNumber = 2,
             EpisodeTitle = "Avsnitt 2",
             FinalPaths = new List<string> { "/library/My Show/S01E02.mkv" },
+            MediaSizeBytes = 1234567890,
+            MediaDurationSeconds = 2712,
             Request = new DownloadRequest { SourceUrl = "https://example.test/x", CategoryHint = MediaCategory.Series },
             Item = new DownloadItem { Title = "ep", SourceUrl = "https://example.test/x", Category = MediaCategory.Series },
         };
@@ -61,6 +63,8 @@ public sealed class JobStoreTests : IDisposable
         Assert.Equal(2, back.EpisodeNumber);
         Assert.Equal("Avsnitt 2", back.EpisodeTitle);
         Assert.Equal(job.FinalPaths, back.FinalPaths);
+        Assert.Equal(1234567890, back.MediaSizeBytes);
+        Assert.Equal(2712, back.MediaDurationSeconds);
         Assert.NotNull(back.Item);
         Assert.Equal(MediaCategory.Series, back.Item!.Category);
     }

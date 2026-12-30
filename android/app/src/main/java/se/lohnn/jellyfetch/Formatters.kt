@@ -83,4 +83,40 @@ object Formatters {
         val remMinutes = minutes % 60
         return "${hours}h ${remMinutes}m"
     }
+
+    /**
+     * Human-readable file size from a byte count measured on disk. Binary units
+     * (1024-based), matching [speed]'s KB/MB convention elsewhere on this screen.
+     * Null/negative ⇒ null (render nothing — never a fake "0 B"); a genuine zero
+     * byte file renders "0 B".
+     */
+    fun fileSize(bytes: Long?): String? {
+        if (bytes == null || bytes < 0) return null
+        if (bytes < 1024) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024) return "%.1f KB".format(kb)
+        val mb = kb / 1024.0
+        if (mb < 1024) return "%.1f MB".format(mb)
+        val gb = mb / 1024.0
+        return "%.2f GB".format(gb)
+    }
+
+    /**
+     * Human-readable total play time from a duration in seconds. Mirrors [eta]'s
+     * shape but is sized for a whole program: "45 min" for the common case, and
+     * "1h 12m" once it runs past an hour. Null/zero/negative ⇒ null (render
+     * nothing, never a fake "0s"); a positive sub-minute duration renders
+     * "less than 1 min" rather than a misleading "0 min".
+     */
+    fun duration(seconds: Long?): String? {
+        if (seconds == null || seconds <= 0) return null
+        val minutes = seconds / 60
+        if (minutes < 60) {
+            if (minutes == 0L) return "less than 1 min"
+            return "$minutes min"
+        }
+        val hours = minutes / 60
+        val remMinutes = minutes % 60
+        return if (remMinutes == 0L) "${hours}h" else "${hours}h ${remMinutes}m"
+    }
 }
